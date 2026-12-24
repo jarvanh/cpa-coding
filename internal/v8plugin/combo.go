@@ -413,7 +413,7 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 			HostCallbackID: req.HostCallbackID,
 		})
 
-		rawResp, callErr := callHostWithTimeout(caller, hostReqBytes, timeoutSeconds(route, false))
+		rawResp, callErr := callHostWithTimeout(caller, hostReqBytes, target.TimeoutFor(route, false))
 		if callErr != nil {
 			envErr := toEnvelopeError(callErr)
 			if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
@@ -607,7 +607,7 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 			HostCallbackID: req.HostCallbackID,
 		})
 
-		rawOpen, callErr := caller("host.model.execute_stream", hostReqBytes)
+		rawOpen, callErr := openStreamWithTimeout(caller, hostReqBytes, target.TimeoutFor(route, true))
 		if callErr != nil {
 			envErr := toEnvelopeError(callErr)
 			if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
@@ -655,7 +655,7 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 			break
 		}
 
-		firstChunk, err := readFirstChunkWithTimeout(caller, openResp.StreamID, timeoutSeconds(route, true))
+		firstChunk, err := readFirstChunkWithTimeout(caller, openResp.StreamID, target.TimeoutFor(route, true))
 		if err != nil {
 			closeHostModelStream(caller, openResp.StreamID)
 			timedOut := errors.Is(err, errTargetTimeout)
@@ -1078,20 +1078,6 @@ func shouldFallbackStatus(status int, route *store.ComboRoute, onUnknownErr bool
 var errTargetTimeout = errors.New("combo target timeout")
 var errResponseValidation = errors.New("combo response validation failed")
 
-func timeoutSeconds(route *store.ComboRoute, stream bool) time.Duration {
-	if route == nil {
-		return 0
-	}
-	sec := route.AttemptTimeoutSeconds
-	if stream {
-		sec = route.FirstByteTimeoutSeconds
-	}
-	if sec <= 0 {
-		return 0
-	}
-	return time.Duration(sec) * time.Second
-}
-
 // callHostWithTimeout bounds a single host.model.execute call. A timed-out call
 // stops the combo from waiting on a hung upstream leg.
 func callHostWithTimeout(caller HostCaller, payload []byte, limit time.Duration) ([]byte, error) {
@@ -1105,6 +1091,32 @@ func callHostWithTimeout(caller HostCaller, payload []byte, limit time.Duration)
 	ch := make(chan result, 1)
 	go func() {
 		raw, err := caller("host.model.execute", payload)
+		ch <- result{raw: raw, err: err}
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.raw, r.err
+	case <-timer.C:
+		return nil, errTargetTimeout
+	}
+}
+
+// openStreamWithTimeout bounds the host.model.execute_stream call: some upstream
+// hangs never return headers, which would otherwise block the combo before the
+// first-chunk stage is ever reached.
+func openStreamWithTimeout(caller HostCaller, payload []byte, limit time.Duration) ([]byte, error) {
+	if limit <= 0 {
+		return caller("host.model.execute_stream", payload)
+	}
+	type result struct {
+		raw []byte
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		raw, err := caller("host.model.execute_stream", payload)
 		ch <- result{raw: raw, err: err}
 	}()
 	timer := time.NewTimer(limit)

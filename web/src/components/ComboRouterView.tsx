@@ -197,7 +197,12 @@ function TargetListEditor({
               onChange={(model) => {
                 if (model === tItem.model) return;
                 const next = [...targets];
-                next[idx] = { model, weight: tItem.weight, enabled: tItem.enabled };
+                next[idx] = {
+                  ...tItem,
+                  model,
+                  weight: tItem.weight,
+                  enabled: tItem.enabled,
+                };
                 onChange(next);
               }}
             />
@@ -222,6 +227,45 @@ function TargetListEditor({
                 />
               </div>
             )}
+
+            <div className="flex items-center gap-1" title={t('combo.legAttemptTimeoutHint')}>
+              <span className="text-[11px] text-[#5A6577]">T:</span>
+              <input
+                type="number"
+                min={-1}
+                max={600}
+                placeholder="0"
+                value={tItem.attempt_timeout_seconds ?? 0}
+                onChange={(e) => {
+                  const next = [...targets];
+                  next[idx] = {
+                    ...next[idx],
+                    attempt_timeout_seconds: Math.max(-1, Number(e.target.value) || 0),
+                  };
+                  onChange(next);
+                }}
+                className="w-14 px-2 py-1.5 bg-white border border-[#E2E6EC] rounded font-mono"
+              />
+            </div>
+            <div className="flex items-center gap-1" title={t('combo.legFirstByteTimeoutHint')}>
+              <span className="text-[11px] text-[#5A6577]">FB:</span>
+              <input
+                type="number"
+                min={-1}
+                max={600}
+                placeholder="0"
+                value={tItem.first_byte_timeout_seconds ?? 0}
+                onChange={(e) => {
+                  const next = [...targets];
+                  next[idx] = {
+                    ...next[idx],
+                    first_byte_timeout_seconds: Math.max(-1, Number(e.target.value) || 0),
+                  };
+                  onChange(next);
+                }}
+                className="w-14 px-2 py-1.5 bg-white border border-[#E2E6EC] rounded font-mono"
+              />
+            </div>
 
             <div className="flex items-center gap-0.5 ml-auto">
               <button

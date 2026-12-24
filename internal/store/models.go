@@ -144,6 +144,28 @@ type ComboTarget struct {
 	Enabled  *bool  `json:"enabled,omitempty" yaml:"enabled,omitempty"`
 	Provider string `json:"provider,omitempty" yaml:"provider,omitempty"`
 	Protocol string `json:"protocol,omitempty" yaml:"protocol,omitempty"`
+	// Per-leg timeout overrides (0 = inherit route-level value, -1 = explicitly off).
+	AttemptTimeoutSeconds   int `json:"attempt_timeout_seconds,omitempty" yaml:"attempt_timeout_seconds,omitempty"`
+	FirstByteTimeoutSeconds int `json:"first_byte_timeout_seconds,omitempty" yaml:"first_byte_timeout_seconds,omitempty"`
+}
+
+// TimeoutFor returns the effective timeout for this leg: leg override first,
+// then route default; -1 explicitly disables the timeout.
+func (t ComboTarget) TimeoutFor(route *ComboRoute, stream bool) time.Duration {
+	sec := t.FirstByteTimeoutSeconds
+	if !stream {
+		sec = t.AttemptTimeoutSeconds
+	}
+	if sec == 0 && route != nil {
+		sec = route.AttemptTimeoutSeconds
+		if stream {
+			sec = route.FirstByteTimeoutSeconds
+		}
+	}
+	if sec <= 0 {
+		return 0
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // IsEnabled reports whether this target is active (nil defaults to true).

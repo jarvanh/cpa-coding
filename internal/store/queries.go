@@ -730,6 +730,12 @@ func normalizeComboRoute(r *ComboRoute) error {
 			tr := true
 			t.Enabled = &tr
 		}
+		if t.AttemptTimeoutSeconds < -1 {
+			t.AttemptTimeoutSeconds = 0
+		}
+		if t.FirstByteTimeoutSeconds < -1 {
+			t.FirstByteTimeoutSeconds = 0
+		}
 		if t.Model != "" {
 			cleaned = append(cleaned, t)
 		}

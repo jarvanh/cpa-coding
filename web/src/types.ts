@@ -178,6 +178,8 @@ export interface ComboTarget {
   protocol?: string;
   weight: number;
   enabled?: boolean;
+  attempt_timeout_seconds?: number;
+  first_byte_timeout_seconds?: number;
 }
 
 export interface ComboRoute {
