@@ -56,3 +56,18 @@ chmod +x build.sh
 ```
 
 Place the resulting `cpa-coding.dylib` / `.so` / `.dll` file into CLIProxyAPI's `plugins/<os>/<arch>/` directory and open **CPACoding** in `management.html`.
+
+## Enhanced Combo Router Fork (jarvanh/cpa-coding)
+
+本 fork 在 CPACoding 0.1.8 基础上补齐组合路由的关键能力，目标是替代原 cpa-coding 承接 free/free3：
+
+- **单腿硬超时**：`attempt_timeout_seconds`（非流式）与 `first_byte_timeout_seconds`（流式首块），
+  默认 30s；头部腿挂起时自动降级，不再让客户端等到 50s 超时。
+- **响应体校验**：`response_validation.forbidden_substrings` / `required_substrings` /
+  `min_content_length`，把 HTTP 200 的上游 notice/伪响应判为失败并换腿。
+- **中流截断冷却**：`require_stream_done`（默认 true），流式缺少 `[DONE]` 时标记该腿失败并冷却。
+- **优先级清晰的降级状态**：`no_fallback_statuses` 优先于 `retry_statuses`，未显式排除的 5xx 一律降级；
+  新增默认 `retry_statuses` 含 401/402，覆盖 666 死腿。
+- **保留原能力**：dashboard、定价同步、请求/响应捕获、视觉路由与所有策略不变。
+
+配置示例见 `docs/enhanced-combo.md`。

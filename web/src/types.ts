@@ -188,6 +188,15 @@ export interface ComboRoute {
   max_attempts: number;
   retry_statuses: number[];
   cooldown_seconds: number;
+  attempt_timeout_seconds?: number;
+  first_byte_timeout_seconds?: number;
+  no_fallback_statuses?: number[];
+  response_validation?: {
+    forbidden_substrings?: string[];
+    required_substrings?: string[];
+    min_content_length?: number;
+  } | null;
+  require_stream_done?: boolean;
   enabled: boolean;
   updated_at?: string;
 }

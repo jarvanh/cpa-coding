@@ -351,6 +351,9 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
   const [editing, setEditing] = useState<ComboRoute | null>(null);
   const [originalName, setOriginalName] = useState<string>();
   const [retryInput, setRetryInput] = useState('403, 429, 500, 502, 503');
+  const [noFallbackInput, setNoFallbackInput] = useState('');
+  const [forbiddenInput, setForbiddenInput] = useState('');
+  const [requiredInput, setRequiredInput] = useState('');
 
   const [editingVision, setEditingVision] = useState<VisionConfig | null>(null);
   const [visionRetryInput, setVisionRetryInput] = useState('403, 429, 500, 502, 503');
@@ -442,12 +445,18 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
             : [{ ...EMPTY_TARGET }],
       });
       setRetryInput((route.retry_statuses ?? [403, 429, 500, 502, 503]).join(', '));
+      setNoFallbackInput((route.no_fallback_statuses ?? []).join(', '));
+      setForbiddenInput((route.response_validation?.forbidden_substrings ?? []).join('\n'));
+      setRequiredInput((route.response_validation?.required_substrings ?? []).join('\n'));
     } else {
       setEditing({
         ...EMPTY_ROUTE,
         targets: [{ ...EMPTY_TARGET, model: mergedModels[0]?.model ?? '' }],
       });
       setRetryInput('403, 429, 500, 502, 503');
+      setNoFallbackInput('');
+      setForbiddenInput('');
+      setRequiredInput('');
     }
   };
 
@@ -487,13 +496,19 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
     await load();
   };
 
-  const parseStatuses = (raw: string) => {
+  const parseStatuses = (raw: string, fallback?: number[]) => {
     const arr = raw
       .split(/[\s,]+/)
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isInteger(n) && n >= 100 && n < 600);
-    return arr.length > 0 ? arr : [403, 429, 500, 502, 503];
+    return arr.length > 0 ? arr : fallback ?? [403, 429, 500, 502, 503];
   };
+
+  const splitLines = (raw: string) =>
+    raw
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -513,12 +528,28 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
     }
 
     try {
-      const route = {
+      const forbidden = splitLines(forbiddenInput);
+      const required = splitLines(requiredInput);
+      const minLen = Math.max(0, Number(editing.response_validation?.min_content_length) || 0);
+      const validation =
+        forbidden.length > 0 || required.length > 0 || minLen > 0
+          ? {
+              ...(forbidden.length > 0 ? { forbidden_substrings: forbidden } : {}),
+              ...(required.length > 0 ? { required_substrings: required } : {}),
+              ...(minLen > 0 ? { min_content_length: minLen } : {}),
+            }
+          : null;
+      const route: ComboRoute = {
         ...editing,
         name: editing.name.trim(),
         description: editing.description.trim(),
         targets: cleanedTargets,
         retry_statuses: parseStatuses(retryInput),
+        attempt_timeout_seconds: Math.max(0, Number(editing.attempt_timeout_seconds) || 0),
+        first_byte_timeout_seconds: Math.max(0, Number(editing.first_byte_timeout_seconds) || 0),
+        no_fallback_statuses: parseStatuses(noFallbackInput, []),
+        response_validation: validation,
+        require_stream_done: Boolean(editing.require_stream_done),
       };
       if (originalName) {
         await upsertCombo(route, originalName);
@@ -952,6 +983,99 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
                   placeholder="403, 429, 500, 502, 503"
                   className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
                 />
+              </div>
+            </div>
+
+            <div className="border-t border-[#E2E6EC] pt-3 space-y-3">
+              <div className="text-xs font-medium text-[#121826]">{t('combo.advancedTitle')}</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.attemptTimeout')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={600}
+                    value={editing.attempt_timeout_seconds ?? 0}
+                    onChange={(e) =>
+                      setEditing({ ...editing, attempt_timeout_seconds: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.firstByteTimeout')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={600}
+                    value={editing.first_byte_timeout_seconds ?? 0}
+                    onChange={(e) =>
+                      setEditing({ ...editing, first_byte_timeout_seconds: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.noFallbackStatuses')}</label>
+                  <input
+                    type="text"
+                    value={noFallbackInput}
+                    onChange={(e) => setNoFallbackInput(e.target.value)}
+                    placeholder="e.g. 401, 402"
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
+                  />
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-[#121826] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(editing.require_stream_done)}
+                  onChange={(e) => setEditing({ ...editing, require_stream_done: e.target.checked })}
+                  className="accent-[#047857]"
+                />
+                {t('combo.requireStreamDone')}
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.forbiddenSubstrings')}</label>
+                  <textarea
+                    rows={2}
+                    value={forbiddenInput}
+                    onChange={(e) => setForbiddenInput(e.target.value)}
+                    placeholder={t('combo.forbiddenPlaceholder')}
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.requiredSubstrings')}</label>
+                  <textarea
+                    rows={2}
+                    value={requiredInput}
+                    onChange={(e) => setRequiredInput(e.target.value)}
+                    placeholder={t('combo.requiredPlaceholder')}
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.minContentLength')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editing.response_validation?.min_content_length ?? 0}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        response_validation: {
+                          ...(editing.response_validation ?? {}),
+                          min_content_length: Math.max(0, Number(e.target.value) || 0),
+                        },
+                      })
+                    }
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
+                  />
+                </div>
               </div>
             </div>
 

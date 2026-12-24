@@ -54,6 +54,11 @@ type PluginConfig struct {
 	RedactHeaders    bool                           `yaml:"redact_headers" json:"redact_headers"`
 	MaxAttempts      int                            `yaml:"max_attempts" json:"max_attempts"`
 	RetryStatuses    []int                          `yaml:"retry_statuses" json:"retry_statuses"`
+	NoFallbackStatuses []int                        `yaml:"no_fallback_statuses" json:"no_fallback_statuses"`
+	AttemptTimeoutSeconds  int                      `yaml:"attempt_timeout_seconds" json:"attempt_timeout_seconds"`
+	FirstByteTimeoutSeconds int                     `yaml:"first_byte_timeout_seconds" json:"first_byte_timeout_seconds"`
+	ResponseValidation *store.ResponseValidationConfig `yaml:"response_validation" json:"response_validation"`
+	RequireStreamDone bool `yaml:"require_stream_done" json:"require_stream_done"`
 	ModelChains      map[string][]store.ComboTarget `yaml:"model_chains" json:"model_chains"`
 	Vision           *store.VisionConfig            `yaml:"vision" json:"vision"`
 }
@@ -71,6 +76,9 @@ func DefaultConfig() PluginConfig {
 		RedactHeaders:    true,
 		MaxAttempts:      3,
 		RetryStatuses:    []int{403, 429, 500, 502, 503},
+		AttemptTimeoutSeconds:  30,
+		FirstByteTimeoutSeconds: 30,
+		RequireStreamDone:      true,
 	}
 }
 
@@ -120,11 +128,16 @@ func (c PluginConfig) ComboRoutesFromConfig() []store.ComboRoute {
 			continue
 		}
 		out = append(out, store.ComboRoute{
-			Name:          name,
-			Targets:       targets,
-			MaxAttempts:   c.MaxAttempts,
-			RetryStatuses: c.RetryStatuses,
-			Enabled:       true,
+			Name:                    name,
+			Targets:                 targets,
+			MaxAttempts:             c.MaxAttempts,
+			RetryStatuses:           c.RetryStatuses,
+			NoFallbackStatuses:      c.NoFallbackStatuses,
+			AttemptTimeoutSeconds:   c.AttemptTimeoutSeconds,
+			FirstByteTimeoutSeconds: c.FirstByteTimeoutSeconds,
+			ResponseValidation:      c.ResponseValidation,
+			RequireStreamDone:       c.RequireStreamDone,
+			Enabled:                 true,
 		})
 	}
 	return out

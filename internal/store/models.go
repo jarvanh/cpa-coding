@@ -160,8 +160,27 @@ type ComboRoute struct {
 	MaxAttempts     int           `json:"max_attempts"`
 	RetryStatuses   []int         `json:"retry_statuses"`
 	CooldownSeconds int           `json:"cooldown_seconds"`
+	// AttemptTimeoutSeconds bounds a single non-streaming host call (0 = off).
+	AttemptTimeoutSeconds int `json:"attempt_timeout_seconds,omitempty"`
+	// FirstByteTimeoutSeconds bounds the wait for the first non-empty stream chunk (0 = off).
+	FirstByteTimeoutSeconds int `json:"first_byte_timeout_seconds,omitempty"`
+	// NoFallbackStatuses removes statuses from the fallback whitelist (takes precedence).
+	NoFallbackStatuses []int `json:"no_fallback_statuses,omitempty"`
+	// ResponseValidation rejects a 200 response that looks like an upstream refusal/notice.
+	ResponseValidation *ResponseValidationConfig `json:"response_validation,omitempty"`
+	// RequireStreamDone marks a stream without the [DONE] sentinel as a failed target.
+	RequireStreamDone bool `json:"require_stream_done,omitempty"`
 	Enabled         bool          `json:"enabled"`
 	UpdatedAt       string        `json:"updated_at"`
+}
+
+// ResponseValidationConfig defines declarative response-body checks that turn a
+// deceptive HTTP 200 (e.g. an upstream "access restricted" notice) into a failed
+// attempt so the combo can fall through to the next target.
+type ResponseValidationConfig struct {
+	ForbiddenSubstrings []string `json:"forbidden_substrings,omitempty"`
+	RequiredSubstrings  []string `json:"required_substrings,omitempty"`
+	MinContentLength    int      `json:"min_content_length,omitempty"`
 }
 
 // HasEnabledTargets reports whether the route has a usable target.

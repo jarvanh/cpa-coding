@@ -700,6 +700,24 @@ func normalizeComboRoute(r *ComboRoute) error {
 	if len(r.RetryStatuses) == 0 {
 		r.RetryStatuses = []int{403, 429, 500, 502, 503}
 	}
+	if r.AttemptTimeoutSeconds < 0 {
+		r.AttemptTimeoutSeconds = 0
+	}
+	if r.FirstByteTimeoutSeconds < 0 {
+		r.FirstByteTimeoutSeconds = 0
+	}
+	if r.ResponseValidation != nil {
+		r.ResponseValidation.ForbiddenSubstrings = cleanValidationStrings(r.ResponseValidation.ForbiddenSubstrings)
+		r.ResponseValidation.RequiredSubstrings = cleanValidationStrings(r.ResponseValidation.RequiredSubstrings)
+		if r.ResponseValidation.MinContentLength < 0 {
+			r.ResponseValidation.MinContentLength = 0
+		}
+		if len(r.ResponseValidation.ForbiddenSubstrings) == 0 &&
+			len(r.ResponseValidation.RequiredSubstrings) == 0 &&
+			r.ResponseValidation.MinContentLength == 0 {
+			r.ResponseValidation = nil
+		}
+	}
 	cleaned := make([]ComboTarget, 0, len(r.Targets))
 	for _, t := range r.Targets {
 		t.Model = strings.TrimSpace(t.Model)
@@ -721,10 +739,23 @@ func normalizeComboRoute(r *ComboRoute) error {
 	return nil
 }
 
+func cleanValidationStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // ListComboRoutes returns all configured combo routes sorted by name.
 func (s *Store) ListComboRoutes(ctx context.Context) ([]ComboRoute, error) {
 	const q = `
-SELECT name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds, enabled, updated_at
+SELECT name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds,
+       attempt_timeout_seconds, first_byte_timeout_seconds, no_fallback_statuses_json, response_validation_json,
+       require_stream_done, enabled, updated_at
 FROM combo_routes
 ORDER BY LOWER(name) ASC;`
 
@@ -737,15 +768,18 @@ ORDER BY LOWER(name) ASC;`
 	out := make([]ComboRoute, 0)
 	for rows.Next() {
 		var r ComboRoute
-		var targetsJSON, retryJSON string
-		var enabledInt int
+		var targetsJSON, retryJSON, noFallbackJSON, validationJSON string
+		var enabledInt, requireDoneInt int
 		if err := rows.Scan(
 			&r.Name, &r.Description, &r.Strategy, &targetsJSON,
-			&r.MaxAttempts, &retryJSON, &r.CooldownSeconds, &enabledInt, &r.UpdatedAt,
+			&r.MaxAttempts, &retryJSON, &r.CooldownSeconds,
+			&r.AttemptTimeoutSeconds, &r.FirstByteTimeoutSeconds, &noFallbackJSON, &validationJSON,
+			&requireDoneInt, &enabledInt, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		r.Enabled = enabledInt != 0
+		r.RequireStreamDone = requireDoneInt != 0
 		_ = json.Unmarshal([]byte(targetsJSON), &r.Targets)
 		_ = json.Unmarshal([]byte(retryJSON), &r.RetryStatuses)
 		if r.Strategy == "" {
@@ -757,6 +791,13 @@ ORDER BY LOWER(name) ASC;`
 		if r.RetryStatuses == nil {
 			r.RetryStatuses = []int{403, 429, 500, 502, 503}
 		}
+		_ = json.Unmarshal([]byte(noFallbackJSON), &r.NoFallbackStatuses)
+		if validationJSON != "" {
+			var v ResponseValidationConfig
+			if json.Unmarshal([]byte(validationJSON), &v) == nil {
+				r.ResponseValidation = &v
+			}
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -765,18 +806,22 @@ ORDER BY LOWER(name) ASC;`
 // GetComboRoute looks up a combo route by name (case-insensitive).
 func (s *Store) GetComboRoute(ctx context.Context, name string) (*ComboRoute, error) {
 	const q = `
-SELECT name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds, enabled, updated_at
+SELECT name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds,
+       attempt_timeout_seconds, first_byte_timeout_seconds, no_fallback_statuses_json, response_validation_json,
+       require_stream_done, enabled, updated_at
 FROM combo_routes
 WHERE LOWER(name) = LOWER(?1)
 ORDER BY name != ?1, name
 LIMIT 1;`
 
 	var r ComboRoute
-	var targetsJSON, retryJSON string
-	var enabledInt int
+	var targetsJSON, retryJSON, noFallbackJSON, validationJSON string
+	var enabledInt, requireDoneInt int
 	err := s.db.QueryRowContext(ctx, q, strings.TrimSpace(name)).Scan(
 		&r.Name, &r.Description, &r.Strategy, &targetsJSON,
-		&r.MaxAttempts, &retryJSON, &r.CooldownSeconds, &enabledInt, &r.UpdatedAt,
+		&r.MaxAttempts, &retryJSON, &r.CooldownSeconds,
+		&r.AttemptTimeoutSeconds, &r.FirstByteTimeoutSeconds, &noFallbackJSON, &validationJSON,
+		&requireDoneInt, &enabledInt, &r.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -785,11 +830,19 @@ LIMIT 1;`
 		return nil, err
 	}
 	r.Enabled = enabledInt != 0
+	r.RequireStreamDone = requireDoneInt != 0
 	if r.Strategy == "" {
 		r.Strategy = "priority"
 	}
 	_ = json.Unmarshal([]byte(targetsJSON), &r.Targets)
 	_ = json.Unmarshal([]byte(retryJSON), &r.RetryStatuses)
+	_ = json.Unmarshal([]byte(noFallbackJSON), &r.NoFallbackStatuses)
+	if validationJSON != "" {
+		var v ResponseValidationConfig
+		if json.Unmarshal([]byte(validationJSON), &v) == nil {
+			r.ResponseValidation = &v
+		}
+	}
 	return &r, nil
 }
 
@@ -835,6 +888,18 @@ func (s *Store) saveComboRoute(ctx context.Context, original string, r ComboRout
 	if err != nil {
 		return err
 	}
+	noFallback, err := json.Marshal(r.NoFallbackStatuses)
+	if err != nil {
+		return err
+	}
+	validation := ""
+	if r.ResponseValidation != nil {
+		raw, err := json.Marshal(r.ResponseValidation)
+		if err != nil {
+			return err
+		}
+		validation = string(raw)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -878,8 +943,10 @@ func (s *Store) saveComboRoute(ctx context.Context, original string, r ComboRout
 
 	const q = `
 INSERT INTO combo_routes (
-	name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds, enabled, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds,
+	attempt_timeout_seconds, first_byte_timeout_seconds, no_fallback_statuses_json, response_validation_json,
+	require_stream_done, enabled, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(name) DO UPDATE SET
 	description = excluded.description,
 	strategy = excluded.strategy,
@@ -887,9 +954,15 @@ ON CONFLICT(name) DO UPDATE SET
 	max_attempts = excluded.max_attempts,
 	retry_statuses_json = excluded.retry_statuses_json,
 	cooldown_seconds = excluded.cooldown_seconds,
+	attempt_timeout_seconds = excluded.attempt_timeout_seconds,
+	first_byte_timeout_seconds = excluded.first_byte_timeout_seconds,
+	no_fallback_statuses_json = excluded.no_fallback_statuses_json,
+	response_validation_json = excluded.response_validation_json,
+	require_stream_done = excluded.require_stream_done,
 	enabled = excluded.enabled,
 	updated_at = excluded.updated_at;`
-	if _, err := tx.ExecContext(ctx, q, r.Name, r.Description, r.Strategy, string(targets), r.MaxAttempts, string(statuses), r.CooldownSeconds, r.Enabled, r.UpdatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, q, r.Name, r.Description, r.Strategy, string(targets), r.MaxAttempts, string(statuses), r.CooldownSeconds,
+		r.AttemptTimeoutSeconds, r.FirstByteTimeoutSeconds, string(noFallback), validation, r.RequireStreamDone, r.Enabled, r.UpdatedAt); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -921,9 +994,11 @@ func (s *Store) SeedComboRoutesFromConfig(ctx context.Context, routes []ComboRou
 	}
 	const q = `
 INSERT INTO combo_routes (
-	name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds, enabled, updated_at
+	name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds,
+	attempt_timeout_seconds, first_byte_timeout_seconds, no_fallback_statuses_json, response_validation_json,
+	require_stream_done, enabled, updated_at
 )
-SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
 WHERE NOT EXISTS (SELECT 1 FROM combo_routes WHERE LOWER(name) = LOWER(?1))
   AND NOT EXISTS (SELECT 1 FROM removed_combo_routes WHERE name = LOWER(?1));`
 
@@ -939,7 +1014,16 @@ WHERE NOT EXISTS (SELECT 1 FROM combo_routes WHERE LOWER(name) = LOWER(?1))
 		}
 		targets, _ := json.Marshal(r.Targets)
 		statuses, _ := json.Marshal(r.RetryStatuses)
-		if _, err := tx.ExecContext(ctx, q, r.Name, r.Description, r.Strategy, string(targets), r.MaxAttempts, string(statuses), r.CooldownSeconds, r.Enabled, r.UpdatedAt); err != nil {
+		noFallback, _ := json.Marshal(r.NoFallbackStatuses)
+		validation := ""
+		if r.ResponseValidation != nil {
+			raw, err := json.Marshal(r.ResponseValidation)
+			if err == nil {
+				validation = string(raw)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, q, r.Name, r.Description, r.Strategy, string(targets), r.MaxAttempts, string(statuses), r.CooldownSeconds,
+			r.AttemptTimeoutSeconds, r.FirstByteTimeoutSeconds, string(noFallback), validation, r.RequireStreamDone, r.Enabled, r.UpdatedAt); err != nil {
 			return err
 		}
 	}

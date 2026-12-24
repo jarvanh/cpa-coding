@@ -166,6 +166,11 @@ var configFields = []configFieldInfo{
 	{Name: "redact_headers", Type: "boolean", Default: true, Description: "Mask sensitive Authorization/API-Key headers in stored logs"},
 	{Name: "max_attempts", Type: "integer", Default: 3, Description: "Default max fallback attempts per combo router chain"},
 	{Name: "retry_statuses", Type: "array", Default: []int{403, 429, 500, 502, 503}, Description: "HTTP statuses triggering fallback to the next target"},
+	{Name: "no_fallback_statuses", Type: "array", Default: []int{}, Description: "HTTP statuses excluded from fallback (takes precedence over retry_statuses)"},
+	{Name: "attempt_timeout_seconds", Type: "integer", Default: 30, Description: "Per-target non-streaming timeout in seconds (0 disables)"},
+	{Name: "first_byte_timeout_seconds", Type: "integer", Default: 30, Description: "Per-target streaming first-chunk timeout in seconds (0 disables)"},
+	{Name: "response_validation", Type: "object", Default: map[string]any{}, Description: "Reject HTTP 200 bodies matching forbidden_substrings / required_substrings / min_content_length"},
+	{Name: "require_stream_done", Type: "boolean", Default: true, Description: "Treat a stream without the [DONE] sentinel as a failed target and cool it down"},
 	{Name: "model_chains", Type: "object", Default: map[string]any{}, Description: "Combo router fallback chains keyed by virtual model alias"},
 }
 

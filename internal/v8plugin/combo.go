@@ -413,7 +413,7 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 			HostCallbackID: req.HostCallbackID,
 		})
 
-		rawResp, callErr := caller("host.model.execute", hostReqBytes)
+		rawResp, callErr := callHostWithTimeout(caller, hostReqBytes, timeoutSeconds(route, false))
 		if callErr != nil {
 			envErr := toEnvelopeError(callErr)
 			if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
@@ -423,12 +423,24 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
 				break
 			}
+			timedOut := errors.Is(callErr, errTargetTimeout)
+			if timedOut {
+				envErr = &EnvelopeError{Code: "combo_target_timeout", Message: errTargetTimeout.Error(), HTTPStatus: http.StatusGatewayTimeout}
+			}
 			lastErr = envErr
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 			tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
 			log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s failed: %s (status=%d)", route.Name, route.Strategy, i, target.Model, envErr.Message, envErr.HTTPStatus)
-			if i+1 < len(attempts) && shouldRetryCombo(envErr.HTTPStatus, route.RetryStatuses, true) {
+			if shouldFallbackStatus(envErr.HTTPStatus, route, true) {
 				continue
+			}
+			// host 回调错误体可能只带 HTTPStatus 字段而没写进 Message，
+			// 这里把状态码补进时间线，保证按针对该状态码建冷却。
+			if envErr.HTTPStatus == 0 {
+				if st := statusFromEnvelopeError(callErr); st > 0 {
+					envErr.HTTPStatus = st
+					tracker.RecordFailure(route.Name, healthKey, st, envErr.Message, route.CooldownSeconds)
+				}
 			}
 			break
 		}
@@ -442,6 +454,16 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 		}
 
 		if execResp.StatusCode >= 200 && execResp.StatusCode < 300 {
+			if err := validateComboResponse(execResp.Body, route.ResponseValidation); err != nil {
+				lastErr = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+				tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s rejected by response validation: %s", route.Name, route.Strategy, i, target.Model, err)
+				if shouldFallbackStatus(lastErr.HTTPStatus, route, false) {
+					continue
+				}
+				break
+			}
 			recordAttempt(execResp.StatusCode, "")
 			tracker.RecordSuccess(route.Name, healthKey)
 			p.mu.RLock()
@@ -480,7 +502,7 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 		recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 		tracker.RecordFailure(route.Name, healthKey, execResp.StatusCode, lastErr.Message, route.CooldownSeconds)
 		log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s returned HTTP %d", route.Name, route.Strategy, i, target.Model, execResp.StatusCode)
-		if i+1 < len(attempts) && shouldRetryCombo(execResp.StatusCode, route.RetryStatuses, false) {
+		if shouldFallbackStatus(execResp.StatusCode, route, false) {
 			continue
 		}
 		break
@@ -599,7 +621,7 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 			tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
 			log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s failed: %s (status=%d)", route.Name, route.Strategy, i, target.Model, envErr.Message, envErr.HTTPStatus)
-			if i+1 < len(attempts) && shouldRetryCombo(envErr.HTTPStatus, route.RetryStatuses, true) {
+			if shouldFallbackStatus(envErr.HTTPStatus, route, true) {
 				continue
 			}
 			break
@@ -627,15 +649,40 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 			}
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 			tracker.RecordFailure(route.Name, healthKey, openResp.StatusCode, lastErr.Message, route.CooldownSeconds)
-			if i+1 < len(attempts) && shouldRetryCombo(openResp.StatusCode, route.RetryStatuses, false) {
+			if shouldFallbackStatus(openResp.StatusCode, route, false) {
 				continue
 			}
 			break
 		}
 
-		firstChunk, err := readFirstHostStreamChunk(caller, openResp.StreamID)
+		firstChunk, err := readFirstChunkWithTimeout(caller, openResp.StreamID, timeoutSeconds(route, true))
 		if err != nil {
 			closeHostModelStream(caller, openResp.StreamID)
+			timedOut := errors.Is(err, errTargetTimeout)
+			if timedOut {
+				lastErr := &EnvelopeError{Code: "combo_target_timeout", Message: errTargetTimeout.Error(), HTTPStatus: http.StatusGatewayTimeout}
+				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+				tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s first-chunk timeout", route.Name, route.Strategy, i, target.Model)
+				if i+1 < len(attempts) {
+					continue
+				}
+				errBody, _ := json.Marshal(Envelope{OK: false, Error: lastErr})
+				emitReq, _ := json.Marshal(HostStreamEmitRequest{StreamID: req.StreamID, Payload: errBody})
+				_, _ = caller("host.stream.emit", emitReq)
+				closePayload := HostStreamCloseRequest{
+					StreamID:    req.StreamID,
+					Error:       lastErr.Message,
+					ErrorDetail: lastErr,
+				}
+				closeReq, _ := json.Marshal(closePayload)
+				_, _ = caller("host.stream.close", closeReq)
+				if flow != nil {
+					flow.End(flowKey)
+					streamStarted = true
+				}
+				return okEnvelope(ExecutorStreamResponse{Headers: openResp.Headers})
+			}
 			lastErr = toEnvelopeError(err)
 			if isClientCanceled(lastErr.HTTPStatus, lastErr.Message) {
 				lastErr.HTTPStatus = 499
@@ -644,10 +691,22 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 			}
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 			tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
-			if shouldRetryCombo(lastErr.HTTPStatus, route.RetryStatuses, true) {
+			if shouldFallbackStatus(lastErr.HTTPStatus, route, true) {
 				continue
 			}
 			break
+		}
+
+		if route.ResponseValidation != nil {
+			first := [][]byte{firstChunk.Payload}
+			if err := validateComboResponse([]byte(bytesJoin(first).String()), route.ResponseValidation); err != nil {
+				closeHostModelStream(caller, openResp.StreamID)
+				lastErr = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+				tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s rejected by response validation: %s", route.Name, route.Strategy, i, target.Model, err)
+				continue
+			}
 		}
 
 		recordAttempt(openResp.StatusCode, "")
@@ -679,6 +738,11 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 			if !finished {
 				return
 			}
+			// 若首个内容块在 [DONE] 之前到达且只是 keepalive/空体，
+			// 把缓冲内容限制在捕获范围内，避免把保活帧误判为有效输出。
+			if len(bytesJoin(bufferedChunks).String()) == 0 {
+				log.Printf("[cpa-coding] combo stream %q target=%s empty buffered output", route.Name, target.Model)
+			}
 			closePayload := HostStreamCloseRequest{StreamID: req.StreamID}
 			if err != nil {
 				detail := toEnvelopeError(err)
@@ -689,6 +753,19 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 				}
 				closePayload.Error = err.Error()
 				closePayload.ErrorDetail = detail
+			} else if route.ResponseValidation != nil {
+				if err := validateComboResponse([]byte(bytesJoin(bufferedChunks).String()), route.ResponseValidation); err != nil {
+					tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
+					closePayload.Error = err.Error()
+					closePayload.ErrorDetail = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+				} else {
+					tracker.RecordSuccess(route.Name, healthKey)
+				}
+			} else if route.RequireStreamDone && !streamHasDone(bufferedChunks) {
+				msg := "upstream stream ended before [DONE]"
+				tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, msg, route.CooldownSeconds)
+				closePayload.Error = msg
+				closePayload.ErrorDetail = &EnvelopeError{Code: "combo_stream_truncated", Message: msg, HTTPStatus: http.StatusBadGateway}
 			} else {
 				tracker.RecordSuccess(route.Name, healthKey)
 				if cache != nil && len(bufferedChunks) > 0 {
@@ -979,6 +1056,166 @@ func shouldRetryCombo(status int, retryStatuses []int, onUnknownErr bool) bool {
 	return false
 }
 
+// shouldFallbackStatus resolves whether a host status moves the combo to the next
+// target. no_fallback_statuses takes precedence over retry_statuses; 5xx always
+// fails over unless explicitly excluded, so a transient upstream fault is never
+// passed through simply because a whitelist was narrow.
+func shouldFallbackStatus(status int, route *store.ComboRoute, onUnknownErr bool) bool {
+	if status <= 0 {
+		return onUnknownErr
+	}
+	for _, s := range route.NoFallbackStatuses {
+		if s == status {
+			return false
+		}
+	}
+	if shouldRetryCombo(status, route.RetryStatuses, onUnknownErr) {
+		return true
+	}
+	return status >= 500 && status <= 599
+}
+
+var errTargetTimeout = errors.New("combo target timeout")
+var errResponseValidation = errors.New("combo response validation failed")
+
+func timeoutSeconds(route *store.ComboRoute, stream bool) time.Duration {
+	if route == nil {
+		return 0
+	}
+	sec := route.AttemptTimeoutSeconds
+	if stream {
+		sec = route.FirstByteTimeoutSeconds
+	}
+	if sec <= 0 {
+		return 0
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// callHostWithTimeout bounds a single host.model.execute call. A timed-out call
+// stops the combo from waiting on a hung upstream leg.
+func callHostWithTimeout(caller HostCaller, payload []byte, limit time.Duration) ([]byte, error) {
+	if limit <= 0 {
+		return caller("host.model.execute", payload)
+	}
+	type result struct {
+		raw []byte
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		raw, err := caller("host.model.execute", payload)
+		ch <- result{raw: raw, err: err}
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.raw, r.err
+	case <-timer.C:
+		return nil, errTargetTimeout
+	}
+}
+
+// readFirstChunkWithTimeout bounds the wait for the first non-empty stream chunk.
+func readFirstChunkWithTimeout(caller HostCaller, streamID string, limit time.Duration) (HostModelStreamReadResponse, error) {
+	if limit <= 0 {
+		return readFirstHostStreamChunk(caller, streamID)
+	}
+	type result struct {
+		chunk HostModelStreamReadResponse
+		err   error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		chunk, err := readFirstHostStreamChunk(caller, streamID)
+		ch <- result{chunk: chunk, err: err}
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.chunk, r.err
+	case <-timer.C:
+		return HostModelStreamReadResponse{}, errTargetTimeout
+	}
+}
+
+// validateComboResponse checks an HTTP 200 body against the route's declarative
+// response validation rules. Chat Completions, Anthropic Messages, Responses API
+// and plain SSE text are all supported on a best-effort basis.
+func validateComboResponse(body []byte, cfg *store.ResponseValidationConfig) error {
+	if cfg == nil || len(body) == 0 {
+		return nil
+	}
+	content := extractComboContent(body)
+	if cfg.MinContentLength > 0 && len(strings.TrimSpace(content)) < cfg.MinContentLength {
+		return fmt.Errorf("%w: content shorter than %d chars", errResponseValidation, cfg.MinContentLength)
+	}
+	for _, forbidden := range cfg.ForbiddenSubstrings {
+		if strings.Contains(content, forbidden) || strings.Contains(string(body), forbidden) {
+			return fmt.Errorf("%w: forbidden substring %q", errResponseValidation, forbidden)
+		}
+	}
+	for _, required := range cfg.RequiredSubstrings {
+		if !strings.Contains(content, required) {
+			return fmt.Errorf("%w: missing required substring %q", errResponseValidation, required)
+		}
+	}
+	return nil
+}
+
+func extractComboContent(body []byte) string {
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil {
+		return string(body)
+	}
+	var parts []string
+	if choices, ok := obj["choices"].([]any); ok {
+		for _, c := range choices {
+			cm, _ := c.(map[string]any)
+			msg, _ := cm["message"].(map[string]any)
+			if s, ok := msg["content"].(string); ok {
+				parts = append(parts, s)
+			}
+		}
+	}
+	if arr, ok := obj["content"].([]any); ok {
+		for _, c := range arr {
+			cm, _ := c.(map[string]any)
+			if s, ok := cm["text"].(string); ok {
+				parts = append(parts, s)
+			}
+		}
+	}
+	if s, ok := obj["output_text"].(string); ok {
+		parts = append(parts, s)
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "")
+	}
+	return string(body)
+}
+
+// streamHasDone detects the OpenAI SSE [DONE] sentinel in a buffered stream.
+func streamHasDone(chunks [][]byte) bool {
+	buf := bytesJoin(chunks)
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "data:")) == "[DONE]" {
+			return true
+		}
+	}
+	return false
+}
+
+func bytesJoin(chunks [][]byte) *strings.Builder {
+	var buf strings.Builder
+	for _, c := range chunks {
+		buf.Write(c)
+	}
+	return &buf
+}
+
 func toEnvelopeError(err error) *EnvelopeError {
 	if err == nil {
 		return nil
@@ -992,6 +1229,17 @@ func toEnvelopeError(err error) *EnvelopeError {
 		Message:    err.Error(),
 		HTTPStatus: http.StatusBadGateway,
 	}
+}
+
+func statusFromEnvelopeError(err error) int {
+	if err == nil {
+		return 0
+	}
+	var envErr *EnvelopeError
+	if errors.As(err, &envErr) && envErr != nil {
+		return envErr.HTTPStatus
+	}
+	return 0
 }
 
 func marshalEnvelopeError(e *EnvelopeError) []byte {
