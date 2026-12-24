@@ -706,6 +706,12 @@ func normalizeComboRoute(r *ComboRoute) error {
 	if r.FirstByteTimeoutSeconds < 0 {
 		r.FirstByteTimeoutSeconds = 0
 	}
+	if r.IdleTimeoutSeconds < -1 {
+		r.IdleTimeoutSeconds = 0
+	}
+	if r.RetriesPerLeg < 0 {
+		r.RetriesPerLeg = 0
+	}
 	if r.ResponseValidation != nil {
 		r.ResponseValidation.ForbiddenSubstrings = cleanValidationStrings(r.ResponseValidation.ForbiddenSubstrings)
 		r.ResponseValidation.RequiredSubstrings = cleanValidationStrings(r.ResponseValidation.RequiredSubstrings)
@@ -761,7 +767,7 @@ func (s *Store) ListComboRoutes(ctx context.Context) ([]ComboRoute, error) {
 	const q = `
 SELECT name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds,
        attempt_timeout_seconds, first_byte_timeout_seconds, no_fallback_statuses_json, response_validation_json,
-       require_stream_done, enabled, updated_at
+       require_stream_done, idle_timeout_seconds, retries_per_leg, enabled, updated_at
 FROM combo_routes
 ORDER BY LOWER(name) ASC;`
 
@@ -780,7 +786,7 @@ ORDER BY LOWER(name) ASC;`
 			&r.Name, &r.Description, &r.Strategy, &targetsJSON,
 			&r.MaxAttempts, &retryJSON, &r.CooldownSeconds,
 			&r.AttemptTimeoutSeconds, &r.FirstByteTimeoutSeconds, &noFallbackJSON, &validationJSON,
-			&requireDoneInt, &enabledInt, &r.UpdatedAt,
+			&requireDoneInt, &r.IdleTimeoutSeconds, &r.RetriesPerLeg, &enabledInt, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -814,7 +820,7 @@ func (s *Store) GetComboRoute(ctx context.Context, name string) (*ComboRoute, er
 	const q = `
 SELECT name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds,
        attempt_timeout_seconds, first_byte_timeout_seconds, no_fallback_statuses_json, response_validation_json,
-       require_stream_done, enabled, updated_at
+       require_stream_done, idle_timeout_seconds, retries_per_leg, enabled, updated_at
 FROM combo_routes
 WHERE LOWER(name) = LOWER(?1)
 ORDER BY name != ?1, name
@@ -827,7 +833,7 @@ LIMIT 1;`
 		&r.Name, &r.Description, &r.Strategy, &targetsJSON,
 		&r.MaxAttempts, &retryJSON, &r.CooldownSeconds,
 		&r.AttemptTimeoutSeconds, &r.FirstByteTimeoutSeconds, &noFallbackJSON, &validationJSON,
-		&requireDoneInt, &enabledInt, &r.UpdatedAt,
+		&requireDoneInt, &r.IdleTimeoutSeconds, &r.RetriesPerLeg, &enabledInt, &r.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -951,8 +957,8 @@ func (s *Store) saveComboRoute(ctx context.Context, original string, r ComboRout
 INSERT INTO combo_routes (
 	name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds,
 	attempt_timeout_seconds, first_byte_timeout_seconds, no_fallback_statuses_json, response_validation_json,
-	require_stream_done, enabled, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	require_stream_done, idle_timeout_seconds, retries_per_leg, enabled, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(name) DO UPDATE SET
 	description = excluded.description,
 	strategy = excluded.strategy,
@@ -965,10 +971,12 @@ ON CONFLICT(name) DO UPDATE SET
 	no_fallback_statuses_json = excluded.no_fallback_statuses_json,
 	response_validation_json = excluded.response_validation_json,
 	require_stream_done = excluded.require_stream_done,
+	idle_timeout_seconds = excluded.idle_timeout_seconds,
+	retries_per_leg = excluded.retries_per_leg,
 	enabled = excluded.enabled,
 	updated_at = excluded.updated_at;`
 	if _, err := tx.ExecContext(ctx, q, r.Name, r.Description, r.Strategy, string(targets), r.MaxAttempts, string(statuses), r.CooldownSeconds,
-		r.AttemptTimeoutSeconds, r.FirstByteTimeoutSeconds, string(noFallback), validation, r.RequireStreamDone, r.Enabled, r.UpdatedAt); err != nil {
+		r.AttemptTimeoutSeconds, r.FirstByteTimeoutSeconds, string(noFallback), validation, r.RequireStreamDone, r.IdleTimeoutSeconds, r.RetriesPerLeg, r.Enabled, r.UpdatedAt); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1002,9 +1010,9 @@ func (s *Store) SeedComboRoutesFromConfig(ctx context.Context, routes []ComboRou
 INSERT INTO combo_routes (
 	name, description, strategy, targets_json, max_attempts, retry_statuses_json, cooldown_seconds,
 	attempt_timeout_seconds, first_byte_timeout_seconds, no_fallback_statuses_json, response_validation_json,
-	require_stream_done, enabled, updated_at
+	require_stream_done, idle_timeout_seconds, retries_per_leg, enabled, updated_at
 )
-SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
 WHERE NOT EXISTS (SELECT 1 FROM combo_routes WHERE LOWER(name) = LOWER(?1))
   AND NOT EXISTS (SELECT 1 FROM removed_combo_routes WHERE name = LOWER(?1));`
 
@@ -1029,7 +1037,7 @@ WHERE NOT EXISTS (SELECT 1 FROM combo_routes WHERE LOWER(name) = LOWER(?1))
 			}
 		}
 		if _, err := tx.ExecContext(ctx, q, r.Name, r.Description, r.Strategy, string(targets), r.MaxAttempts, string(statuses), r.CooldownSeconds,
-			r.AttemptTimeoutSeconds, r.FirstByteTimeoutSeconds, string(noFallback), validation, r.RequireStreamDone, r.Enabled, r.UpdatedAt); err != nil {
+			r.AttemptTimeoutSeconds, r.FirstByteTimeoutSeconds, string(noFallback), validation, r.RequireStreamDone, r.IdleTimeoutSeconds, r.RetriesPerLeg, r.Enabled, r.UpdatedAt); err != nil {
 			return err
 		}
 	}

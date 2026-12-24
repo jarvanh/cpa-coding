@@ -157,6 +157,8 @@ CREATE TABLE IF NOT EXISTS plugin_settings (
 		`ALTER TABLE combo_routes ADD COLUMN no_fallback_statuses_json TEXT NOT NULL DEFAULT '[]';`,
 		`ALTER TABLE combo_routes ADD COLUMN response_validation_json TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE combo_routes ADD COLUMN require_stream_done INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE combo_routes ADD COLUMN idle_timeout_seconds INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE combo_routes ADD COLUMN retries_per_leg INTEGER NOT NULL DEFAULT 0;`,
 	} {
 		_, _ = s.db.ExecContext(ctx, alter)
 	}

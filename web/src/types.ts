@@ -180,6 +180,8 @@ export interface ComboTarget {
   enabled?: boolean;
   attempt_timeout_seconds?: number;
   first_byte_timeout_seconds?: number;
+  idle_timeout_seconds?: number;
+  retries_per_leg?: number;
 }
 
 export interface ComboRoute {
@@ -199,6 +201,8 @@ export interface ComboRoute {
     min_content_length?: number;
   } | null;
   require_stream_done?: boolean;
+  idle_timeout_seconds?: number;
+  retries_per_leg?: number;
   enabled: boolean;
   updated_at?: string;
 }

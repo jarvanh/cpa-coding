@@ -382,130 +382,137 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 	var lastErr *EnvelopeError
 	runID, headers := playgroundRun(req.Headers)
 
+attemptLoop:
 	for i, target := range attempts {
-		healthKey := targetHealthKey(target)
-		started := time.Now()
-		recordAttempt := func(status int, code string) {
-			flow.recordPlaygroundAttempt(runID, target.Model, target.Provider, started, status, code)
-		}
-		if flow != nil {
-			flow.Start(flowKey, target.Model, route.Name, req.SourceFormat)
-		}
-		exitProto := target.Protocol
-		if exitProto == "" {
-			exitProto = req.Format
-		}
-		if exitProto == "" {
-			exitProto = req.SourceFormat
-		}
+		legRetries := target.RetriesFor(route)
+		for legTry := 0; legTry <= legRetries; legTry++ {
+			if legTry > 0 {
+				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s retry %d/%d", route.Name, route.Strategy, i, target.Model, legTry, legRetries)
+			}
+			healthKey := targetHealthKey(target)
+			started := time.Now()
+			recordAttempt := func(status int, code string) {
+				flow.recordPlaygroundAttempt(runID, target.Model, target.Provider, started, status, code)
+			}
+			if flow != nil {
+				flow.Start(flowKey, target.Model, route.Name, req.SourceFormat)
+			}
+			exitProto := target.Protocol
+			if exitProto == "" {
+				exitProto = req.Format
+			}
+			if exitProto == "" {
+				exitProto = req.SourceFormat
+			}
 
-		hostReqBytes, _ := json.Marshal(HostModelExecutionRequest{
-			EntryProtocol:  req.SourceFormat,
-			ExitProtocol:   exitProto,
-			Model:          target.Model,
-			Stream:         false,
-			Body:           reqBody,
-			Headers:        headers,
-			Query:          req.Query,
-			Alt:            req.Alt,
-			ForcedProvider: target.Provider,
-			CallerScope:    callerScope,
-			HostCallbackID: req.HostCallbackID,
-		})
+			hostReqBytes, _ := json.Marshal(HostModelExecutionRequest{
+				EntryProtocol:  req.SourceFormat,
+				ExitProtocol:   exitProto,
+				Model:          target.Model,
+				Stream:         false,
+				Body:           reqBody,
+				Headers:        headers,
+				Query:          req.Query,
+				Alt:            req.Alt,
+				ForcedProvider: target.Provider,
+				CallerScope:    callerScope,
+				HostCallbackID: req.HostCallbackID,
+			})
 
-		rawResp, callErr := callHostWithTimeout(caller, hostReqBytes, target.TimeoutFor(route, false))
-		if callErr != nil {
-			envErr := toEnvelopeError(callErr)
-			if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
-				envErr.HTTPStatus = 499
-				lastErr = envErr
-				recordAttempt(499, envErr.Code)
-				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
-				break
-			}
-			timedOut := errors.Is(callErr, errTargetTimeout)
-			if timedOut {
-				envErr = &EnvelopeError{Code: "combo_target_timeout", Message: errTargetTimeout.Error(), HTTPStatus: http.StatusGatewayTimeout}
-			}
-			lastErr = envErr
-			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-			tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
-			log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s failed: %s (status=%d)", route.Name, route.Strategy, i, target.Model, envErr.Message, envErr.HTTPStatus)
-			if shouldFallbackStatus(envErr.HTTPStatus, route, true) {
-				continue
-			}
-			// host 回调错误体可能只带 HTTPStatus 字段而没写进 Message，
-			// 这里把状态码补进时间线，保证按针对该状态码建冷却。
-			if envErr.HTTPStatus == 0 {
-				if st := statusFromEnvelopeError(callErr); st > 0 {
-					envErr.HTTPStatus = st
-					tracker.RecordFailure(route.Name, healthKey, st, envErr.Message, route.CooldownSeconds)
+			rawResp, callErr := callHostWithTimeout(caller, hostReqBytes, target.TimeoutFor(route, false))
+			if callErr != nil {
+				envErr := toEnvelopeError(callErr)
+				if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
+					envErr.HTTPStatus = 499
+					lastErr = envErr
+					recordAttempt(499, envErr.Code)
+					log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
+					break attemptLoop
 				}
-			}
-			break
-		}
-
-		var execResp HostModelExecutionResponse
-		if err := json.Unmarshal(rawResp, &execResp); err != nil {
-			lastErr = &EnvelopeError{Code: "decode_error", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
-			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-			tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
-			continue
-		}
-
-		if execResp.StatusCode >= 200 && execResp.StatusCode < 300 {
-			if err := validateComboResponse(execResp.Body, route.ResponseValidation); err != nil {
-				lastErr = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+				timedOut := errors.Is(callErr, errTargetTimeout)
+				if timedOut {
+					envErr = &EnvelopeError{Code: "combo_target_timeout", Message: errTargetTimeout.Error(), HTTPStatus: http.StatusGatewayTimeout}
+				}
+				lastErr = envErr
 				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
-				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s rejected by response validation: %s", route.Name, route.Strategy, i, target.Model, err)
-				if shouldFallbackStatus(lastErr.HTTPStatus, route, false) {
+				tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
+				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s failed: %s (status=%d)", route.Name, route.Strategy, i, target.Model, envErr.Message, envErr.HTTPStatus)
+				if shouldFallbackStatus(envErr.HTTPStatus, route, true) {
 					continue
 				}
+				// host 回调错误体可能只带 HTTPStatus 字段而没写进 Message，
+				// 这里把状态码补进时间线，保证按针对该状态码建冷却。
+				if envErr.HTTPStatus == 0 {
+					if st := statusFromEnvelopeError(callErr); st > 0 {
+						envErr.HTTPStatus = st
+						tracker.RecordFailure(route.Name, healthKey, st, envErr.Message, route.CooldownSeconds)
+					}
+				}
 				break
 			}
-			recordAttempt(execResp.StatusCode, "")
-			tracker.RecordSuccess(route.Name, healthKey)
-			p.mu.RLock()
-			cache := p.cache
-			cfg := p.cfg
-			p.mu.RUnlock()
-			if cache != nil {
-				logID, captured, wireParsed := cache.RecordResponse(ResponseInterceptRequest{
-					Kind:            "execution",
-					RequestID:       req.RequestID,
-					TraceID:         req.TraceID,
-					SourceFormat:    req.SourceFormat,
-					Model:           req.Model,
-					RequestHeaders:  req.Headers,
-					ResponseHeaders: execResp.Headers,
-					OriginalRequest: reqBody,
-					Body:            execResp.Body,
-					StatusCode:      execResp.StatusCode,
-					Metadata:        req.Metadata,
-				})
-				flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
-			}
-			return okEnvelope(ExecutorResponse{
-				Payload: execResp.Body,
-				Headers: execResp.Headers,
-			})
-		}
 
-		lastErr = formatRetryError(execResp.StatusCode, execResp.Body)
-		if isClientCanceled(execResp.StatusCode, lastErr.Message) {
-			lastErr.HTTPStatus = 499
-			recordAttempt(499, lastErr.Code)
-			log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s returned HTTP 499 (client canceled)", route.Name, route.Strategy, i, target.Model)
-			break
+			var execResp HostModelExecutionResponse
+			if err := json.Unmarshal(rawResp, &execResp); err != nil {
+				lastErr = &EnvelopeError{Code: "decode_error", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+				tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
+				continue
+			}
+
+			if execResp.StatusCode >= 200 && execResp.StatusCode < 300 {
+				if err := validateComboResponse(execResp.Body, route.ResponseValidation); err != nil {
+					lastErr = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+					recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+					tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+					log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s rejected by response validation: %s", route.Name, route.Strategy, i, target.Model, err)
+					if shouldFallbackStatus(lastErr.HTTPStatus, route, false) {
+						continue
+					}
+					break attemptLoop
+				}
+				recordAttempt(execResp.StatusCode, "")
+				tracker.RecordSuccess(route.Name, healthKey)
+				p.mu.RLock()
+				cache := p.cache
+				cfg := p.cfg
+				p.mu.RUnlock()
+				if cache != nil {
+					logID, captured, wireParsed := cache.RecordResponse(ResponseInterceptRequest{
+						Kind:            "execution",
+						RequestID:       req.RequestID,
+						TraceID:         req.TraceID,
+						SourceFormat:    req.SourceFormat,
+						Model:           req.Model,
+						RequestHeaders:  req.Headers,
+						ResponseHeaders: execResp.Headers,
+						OriginalRequest: reqBody,
+						Body:            execResp.Body,
+						StatusCode:      execResp.StatusCode,
+						Metadata:        req.Metadata,
+					})
+					flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
+				}
+				return okEnvelope(ExecutorResponse{
+					Payload: execResp.Body,
+					Headers: execResp.Headers,
+				})
+			}
+
+			lastErr = formatRetryError(execResp.StatusCode, execResp.Body)
+			if isClientCanceled(execResp.StatusCode, lastErr.Message) {
+				lastErr.HTTPStatus = 499
+				recordAttempt(499, lastErr.Code)
+				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s returned HTTP 499 (client canceled)", route.Name, route.Strategy, i, target.Model)
+				break
+			}
+			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+			tracker.RecordFailure(route.Name, healthKey, execResp.StatusCode, lastErr.Message, route.CooldownSeconds)
+			log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s returned HTTP %d", route.Name, route.Strategy, i, target.Model, execResp.StatusCode)
+			if shouldFallbackStatus(execResp.StatusCode, route, false) {
+				continue
+			}
+			break attemptLoop
 		}
-		recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-		tracker.RecordFailure(route.Name, healthKey, execResp.StatusCode, lastErr.Message, route.CooldownSeconds)
-		log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s returned HTTP %d", route.Name, route.Strategy, i, target.Model, execResp.StatusCode)
-		if shouldFallbackStatus(execResp.StatusCode, route, false) {
-			continue
-		}
-		break
 	}
 
 	if lastErr == nil {
@@ -576,212 +583,223 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 	var lastErr *EnvelopeError
 	runID, headers := playgroundRun(req.Headers)
 
+streamLoop:
 	for i, target := range attempts {
-		healthKey := targetHealthKey(target)
-		started := time.Now()
-		recordAttempt := func(status int, code string) {
-			flow.recordPlaygroundAttempt(runID, target.Model, target.Provider, started, status, code)
-		}
-		if flow != nil {
-			flow.Start(flowKey, target.Model, route.Name, req.SourceFormat)
-		}
-		exitProto := target.Protocol
-		if exitProto == "" {
-			exitProto = req.Format
-		}
-		if exitProto == "" {
-			exitProto = req.SourceFormat
-		}
+		legRetries := target.RetriesFor(route)
+		for legTry := 0; legTry <= legRetries; legTry++ {
+			if legTry > 0 {
+				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s retry %d/%d", route.Name, route.Strategy, i, target.Model, legTry, legRetries)
+			}
+			healthKey := targetHealthKey(target)
+			started := time.Now()
+			recordAttempt := func(status int, code string) {
+				flow.recordPlaygroundAttempt(runID, target.Model, target.Provider, started, status, code)
+			}
+			if flow != nil {
+				flow.Start(flowKey, target.Model, route.Name, req.SourceFormat)
+			}
+			exitProto := target.Protocol
+			if exitProto == "" {
+				exitProto = req.Format
+			}
+			if exitProto == "" {
+				exitProto = req.SourceFormat
+			}
 
-		hostReqBytes, _ := json.Marshal(HostModelExecutionRequest{
-			EntryProtocol:  req.SourceFormat,
-			ExitProtocol:   exitProto,
-			Model:          target.Model,
-			Stream:         true,
-			Body:           reqBody,
-			Headers:        headers,
-			Query:          req.Query,
-			Alt:            req.Alt,
-			ForcedProvider: target.Provider,
-			CallerScope:    callerScope,
-			HostCallbackID: req.HostCallbackID,
-		})
+			hostReqBytes, _ := json.Marshal(HostModelExecutionRequest{
+				EntryProtocol:  req.SourceFormat,
+				ExitProtocol:   exitProto,
+				Model:          target.Model,
+				Stream:         true,
+				Body:           reqBody,
+				Headers:        headers,
+				Query:          req.Query,
+				Alt:            req.Alt,
+				ForcedProvider: target.Provider,
+				CallerScope:    callerScope,
+				HostCallbackID: req.HostCallbackID,
+			})
 
-		rawOpen, callErr := openStreamWithTimeout(caller, hostReqBytes, target.TimeoutFor(route, true))
-		if callErr != nil {
-			envErr := toEnvelopeError(callErr)
-			if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
-				envErr.HTTPStatus = 499
+			rawOpen, callErr := openStreamWithTimeout(caller, hostReqBytes, target.TimeoutFor(route, true))
+			if callErr != nil {
+				envErr := toEnvelopeError(callErr)
+				if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
+					envErr.HTTPStatus = 499
+					lastErr = envErr
+					recordAttempt(499, envErr.Code)
+					log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
+					break streamLoop
+				}
 				lastErr = envErr
-				recordAttempt(499, envErr.Code)
-				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
-				break
-			}
-			lastErr = envErr
-			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-			tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
-			log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s failed: %s (status=%d)", route.Name, route.Strategy, i, target.Model, envErr.Message, envErr.HTTPStatus)
-			if shouldFallbackStatus(envErr.HTTPStatus, route, true) {
-				continue
-			}
-			break
-		}
-
-		var openResp HostModelStreamResponse
-		if err := json.Unmarshal(rawOpen, &openResp); err != nil || openResp.StreamID == "" {
-			lastErr = &EnvelopeError{Code: "decode_error", Message: "invalid host stream response", HTTPStatus: http.StatusBadGateway}
-			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-			tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, lastErr.Message, route.CooldownSeconds)
-			continue
-		}
-
-		if openResp.StatusCode >= 400 {
-			closeHostModelStream(caller, openResp.StreamID)
-			lastErr = &EnvelopeError{
-				Code:       "combo_target_failed",
-				Message:    fmt.Sprintf("combo target %s returned HTTP %d", target.Model, openResp.StatusCode),
-				HTTPStatus: openResp.StatusCode,
-			}
-			if isClientCanceled(openResp.StatusCode, lastErr.Message) {
-				lastErr.HTTPStatus = 499
-				recordAttempt(499, lastErr.Code)
-				break
-			}
-			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-			tracker.RecordFailure(route.Name, healthKey, openResp.StatusCode, lastErr.Message, route.CooldownSeconds)
-			if shouldFallbackStatus(openResp.StatusCode, route, false) {
-				continue
-			}
-			break
-		}
-
-		firstChunk, err := readFirstChunkWithTimeout(caller, openResp.StreamID, target.TimeoutFor(route, true))
-		if err != nil {
-			closeHostModelStream(caller, openResp.StreamID)
-			timedOut := errors.Is(err, errTargetTimeout)
-			if timedOut {
-				lastErr := &EnvelopeError{Code: "combo_target_timeout", Message: errTargetTimeout.Error(), HTTPStatus: http.StatusGatewayTimeout}
 				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
-				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s first-chunk timeout", route.Name, route.Strategy, i, target.Model)
-				if i+1 < len(attempts) {
+				tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
+				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s failed: %s (status=%d)", route.Name, route.Strategy, i, target.Model, envErr.Message, envErr.HTTPStatus)
+				if shouldFallbackStatus(envErr.HTTPStatus, route, true) {
 					continue
 				}
-				errBody, _ := json.Marshal(Envelope{OK: false, Error: lastErr})
-				emitReq, _ := json.Marshal(HostStreamEmitRequest{StreamID: req.StreamID, Payload: errBody})
-				_, _ = caller("host.stream.emit", emitReq)
-				closePayload := HostStreamCloseRequest{
-					StreamID:    req.StreamID,
-					Error:       lastErr.Message,
-					ErrorDetail: lastErr,
+				break streamLoop
+			}
+
+			var openResp HostModelStreamResponse
+			if err := json.Unmarshal(rawOpen, &openResp); err != nil || openResp.StreamID == "" {
+				lastErr = &EnvelopeError{Code: "decode_error", Message: "invalid host stream response", HTTPStatus: http.StatusBadGateway}
+				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+				tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, lastErr.Message, route.CooldownSeconds)
+				continue
+			}
+
+			if openResp.StatusCode >= 400 {
+				closeHostModelStream(caller, openResp.StreamID)
+				lastErr = &EnvelopeError{
+					Code:       "combo_target_failed",
+					Message:    fmt.Sprintf("combo target %s returned HTTP %d", target.Model, openResp.StatusCode),
+					HTTPStatus: openResp.StatusCode,
+				}
+				if isClientCanceled(openResp.StatusCode, lastErr.Message) {
+					lastErr.HTTPStatus = 499
+					recordAttempt(499, lastErr.Code)
+					break streamLoop
+				}
+				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+				tracker.RecordFailure(route.Name, healthKey, openResp.StatusCode, lastErr.Message, route.CooldownSeconds)
+				if shouldFallbackStatus(openResp.StatusCode, route, false) {
+					continue
+				}
+				break streamLoop
+			}
+
+			firstChunk, err := readFirstChunkWithTimeout(caller, openResp.StreamID, target.TimeoutFor(route, true))
+			if err != nil {
+				closeHostModelStream(caller, openResp.StreamID)
+				timedOut := errors.Is(err, errTargetTimeout)
+				if timedOut {
+					lastErr := &EnvelopeError{Code: "combo_target_timeout", Message: errTargetTimeout.Error(), HTTPStatus: http.StatusGatewayTimeout}
+					recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+					tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+					log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s first-chunk timeout", route.Name, route.Strategy, i, target.Model)
+					if i+1 < len(attempts) {
+						continue
+					}
+					errBody, _ := json.Marshal(Envelope{OK: false, Error: lastErr})
+					emitReq, _ := json.Marshal(HostStreamEmitRequest{StreamID: req.StreamID, Payload: errBody})
+					_, _ = caller("host.stream.emit", emitReq)
+					closePayload := HostStreamCloseRequest{
+						StreamID:    req.StreamID,
+						Error:       lastErr.Message,
+						ErrorDetail: lastErr,
+					}
+					closeReq, _ := json.Marshal(closePayload)
+					_, _ = caller("host.stream.close", closeReq)
+					if flow != nil {
+						flow.End(flowKey)
+						streamStarted = true
+					}
+					return okEnvelope(ExecutorStreamResponse{Headers: openResp.Headers})
+				}
+				lastErr = toEnvelopeError(err)
+				if isClientCanceled(lastErr.HTTPStatus, lastErr.Message) {
+					lastErr.HTTPStatus = 499
+					recordAttempt(499, lastErr.Code)
+					break streamLoop
+				}
+				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+				tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+				if shouldFallbackStatus(lastErr.HTTPStatus, route, true) {
+					continue
+				}
+				break streamLoop
+			}
+
+			if route.ResponseValidation != nil {
+				first := [][]byte{firstChunk.Payload}
+				if err := validateComboResponse([]byte(bytesJoin(first).String()), route.ResponseValidation); err != nil {
+					closeHostModelStream(caller, openResp.StreamID)
+					lastErr = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+					recordAttempt(lastErr.HTTPStatus, lastErr.Code)
+					tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+					log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s rejected by response validation: %s", route.Name, route.Strategy, i, target.Model, err)
+					continue
+				}
+			}
+
+			recordAttempt(openResp.StatusCode, "")
+			streamStarted = true
+			go func() {
+				defer closeHostModelStream(caller, openResp.StreamID)
+				if flow != nil {
+					defer flow.End(flowKey)
+				}
+				var bufferedChunks [][]byte
+				bufferedBytes := 0
+				maxCaptureBytes := 0
+				if cache != nil {
+					maxCaptureBytes = cache.maxBytes
+				}
+				onChunk := func(b []byte) {
+					if cache == nil || maxCaptureBytes <= 0 || bufferedBytes >= maxCaptureBytes {
+						return
+					}
+					rem := maxCaptureBytes - bufferedBytes
+					cp := b
+					if len(cp) > rem {
+						cp = cp[:rem]
+					}
+					bufferedChunks = append(bufferedChunks, append([]byte(nil), cp...))
+					bufferedBytes += len(cp)
+				}
+				finished, err := pumpHostStream(caller, openResp.StreamID, req.StreamID, firstChunk, onChunk, target.IdleTimeoutFor(route))
+				if !finished {
+					return
+				}
+				// 若首个内容块在 [DONE] 之前到达且只是 keepalive/空体，
+				// 把缓冲内容限制在捕获范围内，避免把保活帧误判为有效输出。
+				if len(bytesJoin(bufferedChunks).String()) == 0 {
+					log.Printf("[cpa-coding] combo stream %q target=%s empty buffered output", route.Name, target.Model)
+				}
+				closePayload := HostStreamCloseRequest{StreamID: req.StreamID}
+				if err != nil {
+					detail := toEnvelopeError(err)
+					if errors.Is(err, errStreamIdle) {
+						detail = &EnvelopeError{Code: "combo_stream_idle_timeout", Message: errStreamIdle.Error(), HTTPStatus: http.StatusGatewayTimeout}
+						log.Printf("[cpa-coding] combo stream %q target=%s killed by idle watchdog", route.Name, target.Model)
+					}
+					if isClientCanceled(detail.HTTPStatus, detail.Message) {
+						detail.HTTPStatus = 499
+					} else {
+						tracker.RecordFailure(route.Name, healthKey, detail.HTTPStatus, detail.Message, route.CooldownSeconds)
+					}
+					closePayload.Error = err.Error()
+					closePayload.ErrorDetail = detail
+				} else if route.ResponseValidation != nil {
+					if err := validateComboResponse([]byte(bytesJoin(bufferedChunks).String()), route.ResponseValidation); err != nil {
+						tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
+						closePayload.Error = err.Error()
+						closePayload.ErrorDetail = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+					} else {
+						tracker.RecordSuccess(route.Name, healthKey)
+					}
+				} else if route.RequireStreamDone && !streamHasDone(bufferedChunks) {
+					msg := "upstream stream ended before [DONE]"
+					tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, msg, route.CooldownSeconds)
+					closePayload.Error = msg
+					closePayload.ErrorDetail = &EnvelopeError{Code: "combo_stream_truncated", Message: msg, HTTPStatus: http.StatusBadGateway}
+				} else {
+					tracker.RecordSuccess(route.Name, healthKey)
+					if cache != nil && len(bufferedChunks) > 0 {
+						logID, captured, wireParsed := cache.RecordFallbackStream(
+							req.TraceID, req.RequestID, req.Metadata, req.SourceFormat, reqBody, openResp.Headers, bufferedChunks,
+						)
+						flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
+					}
 				}
 				closeReq, _ := json.Marshal(closePayload)
 				_, _ = caller("host.stream.close", closeReq)
-				if flow != nil {
-					flow.End(flowKey)
-					streamStarted = true
-				}
-				return okEnvelope(ExecutorStreamResponse{Headers: openResp.Headers})
-			}
-			lastErr = toEnvelopeError(err)
-			if isClientCanceled(lastErr.HTTPStatus, lastErr.Message) {
-				lastErr.HTTPStatus = 499
-				recordAttempt(499, lastErr.Code)
-				break
-			}
-			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-			tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
-			if shouldFallbackStatus(lastErr.HTTPStatus, route, true) {
-				continue
-			}
-			break
+			}()
+
+			return okEnvelope(ExecutorStreamResponse{
+				Headers: openResp.Headers,
+			})
 		}
-
-		if route.ResponseValidation != nil {
-			first := [][]byte{firstChunk.Payload}
-			if err := validateComboResponse([]byte(bytesJoin(first).String()), route.ResponseValidation); err != nil {
-				closeHostModelStream(caller, openResp.StreamID)
-				lastErr = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
-				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
-				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s rejected by response validation: %s", route.Name, route.Strategy, i, target.Model, err)
-				continue
-			}
-		}
-
-		recordAttempt(openResp.StatusCode, "")
-		streamStarted = true
-		go func() {
-			defer closeHostModelStream(caller, openResp.StreamID)
-			if flow != nil {
-				defer flow.End(flowKey)
-			}
-			var bufferedChunks [][]byte
-			bufferedBytes := 0
-			maxCaptureBytes := 0
-			if cache != nil {
-				maxCaptureBytes = cache.maxBytes
-			}
-			onChunk := func(b []byte) {
-				if cache == nil || maxCaptureBytes <= 0 || bufferedBytes >= maxCaptureBytes {
-					return
-				}
-				rem := maxCaptureBytes - bufferedBytes
-				cp := b
-				if len(cp) > rem {
-					cp = cp[:rem]
-				}
-				bufferedChunks = append(bufferedChunks, append([]byte(nil), cp...))
-				bufferedBytes += len(cp)
-			}
-			finished, err := pumpHostStream(caller, openResp.StreamID, req.StreamID, firstChunk, onChunk)
-			if !finished {
-				return
-			}
-			// 若首个内容块在 [DONE] 之前到达且只是 keepalive/空体，
-			// 把缓冲内容限制在捕获范围内，避免把保活帧误判为有效输出。
-			if len(bytesJoin(bufferedChunks).String()) == 0 {
-				log.Printf("[cpa-coding] combo stream %q target=%s empty buffered output", route.Name, target.Model)
-			}
-			closePayload := HostStreamCloseRequest{StreamID: req.StreamID}
-			if err != nil {
-				detail := toEnvelopeError(err)
-				if isClientCanceled(detail.HTTPStatus, detail.Message) {
-					detail.HTTPStatus = 499
-				} else {
-					tracker.RecordFailure(route.Name, healthKey, detail.HTTPStatus, detail.Message, route.CooldownSeconds)
-				}
-				closePayload.Error = err.Error()
-				closePayload.ErrorDetail = detail
-			} else if route.ResponseValidation != nil {
-				if err := validateComboResponse([]byte(bytesJoin(bufferedChunks).String()), route.ResponseValidation); err != nil {
-					tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
-					closePayload.Error = err.Error()
-					closePayload.ErrorDetail = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
-				} else {
-					tracker.RecordSuccess(route.Name, healthKey)
-				}
-			} else if route.RequireStreamDone && !streamHasDone(bufferedChunks) {
-				msg := "upstream stream ended before [DONE]"
-				tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, msg, route.CooldownSeconds)
-				closePayload.Error = msg
-				closePayload.ErrorDetail = &EnvelopeError{Code: "combo_stream_truncated", Message: msg, HTTPStatus: http.StatusBadGateway}
-			} else {
-				tracker.RecordSuccess(route.Name, healthKey)
-				if cache != nil && len(bufferedChunks) > 0 {
-					logID, captured, wireParsed := cache.RecordFallbackStream(
-						req.TraceID, req.RequestID, req.Metadata, req.SourceFormat, reqBody, openResp.Headers, bufferedChunks,
-					)
-					flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
-				}
-			}
-			closeReq, _ := json.Marshal(closePayload)
-			_, _ = caller("host.stream.close", closeReq)
-		}()
-
-		return okEnvelope(ExecutorStreamResponse{
-			Headers: openResp.Headers,
-		})
 	}
 
 	if lastErr == nil {
@@ -880,10 +898,18 @@ func readFirstHostStreamChunk(caller HostCaller, streamID string) (HostModelStre
 	}
 }
 
+// errStreamIdle marks a stream killed by the mid-stream idle watchdog.
+var errStreamIdle = errors.New("combo stream idle timeout")
+
 // pumpHostStream returns false when the downstream no longer accepts data.
-func pumpHostStream(caller HostCaller, upstreamID, downstreamID string, chunk HostModelStreamReadResponse, onChunk func([]byte)) (bool, error) {
+// idle > 0 enables the mid-stream watchdog: if no new non-empty chunk arrives
+// within idle seconds of the last one, the stream is declared stuck and the
+// caller records a failure and closes the downstream stream with an error.
+func pumpHostStream(caller HostCaller, upstreamID, downstreamID string, chunk HostModelStreamReadResponse, onChunk func([]byte), idle time.Duration) (bool, error) {
+	lastData := time.Now()
 	for {
 		if len(chunk.Payload) > 0 {
+			lastData = time.Now()
 			if onChunk != nil {
 				onChunk(chunk.Payload)
 			}
@@ -899,10 +925,43 @@ func pumpHostStream(caller HostCaller, upstreamID, downstreamID string, chunk Ho
 			return true, nil
 		}
 		var err error
-		chunk, err = readHostStreamChunk(caller, upstreamID)
+		chunk, err = readChunkWithIdleTimeout(caller, upstreamID, idle, &lastData)
 		if err != nil {
 			return true, err
 		}
+	}
+}
+
+// readChunkWithIdleTimeout wraps a single blocking chunk read with the idle
+// watchdog. The host read may block forever on a stuck upstream, so it runs in
+// a goroutine and the select enforces the gap since the last data chunk.
+// Empty chunks (keepalive comments etc.) do not reset the watchdog. A zero
+// idle disables the watchdog (plain blocking read).
+func readChunkWithIdleTimeout(caller HostCaller, streamID string, idle time.Duration, lastData *time.Time) (HostModelStreamReadResponse, error) {
+	if idle <= 0 {
+		return readHostStreamChunk(caller, streamID)
+	}
+	deadline := lastData.Add(idle)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return HostModelStreamReadResponse{}, errStreamIdle
+	}
+	type result struct {
+		chunk HostModelStreamReadResponse
+		err   error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		chunk, err := readHostStreamChunk(caller, streamID)
+		ch <- result{chunk: chunk, err: err}
+	}()
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.chunk, r.err
+	case <-timer.C:
+		return HostModelStreamReadResponse{}, errStreamIdle
 	}
 }
 

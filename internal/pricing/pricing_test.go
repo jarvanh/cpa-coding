@@ -53,7 +53,7 @@ func TestCalculateCostAndCacheSavings(t *testing.T) {
 	}
 
 	cost, savings := CalculateCost(usage, p)
-	wantCost := 0.30 + 0.75 + 0.06 + 0.15 // 1.26
+	wantCost := 0.30 + 0.75 + 0.06 + 0.15                // 1.26
 	wantSavings := 200_000 * (3.00 - 0.30) / 1_000_000.0 // 0.54
 
 	if !almostEqual(cost, wantCost) {

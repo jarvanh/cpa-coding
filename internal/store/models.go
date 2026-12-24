@@ -147,6 +147,12 @@ type ComboTarget struct {
 	// Per-leg timeout overrides (0 = inherit route-level value, -1 = explicitly off).
 	AttemptTimeoutSeconds   int `json:"attempt_timeout_seconds,omitempty" yaml:"attempt_timeout_seconds,omitempty"`
 	FirstByteTimeoutSeconds int `json:"first_byte_timeout_seconds,omitempty" yaml:"first_byte_timeout_seconds,omitempty"`
+	// Per-leg stream idle watchdog override (0 = inherit, -1 = off): kill the
+	// stream when no new chunk arrives within N seconds after the first chunk.
+	IdleTimeoutSeconds int `json:"idle_timeout_seconds,omitempty" yaml:"idle_timeout_seconds,omitempty"`
+	// Per-leg retry count override (nil = inherit route default): extra tries on
+	// the same leg before falling through to the next one.
+	RetriesPerLeg *int `json:"retries_per_leg,omitempty" yaml:"retries_per_leg,omitempty"`
 }
 
 // TimeoutFor returns the effective timeout for this leg: leg override first,
@@ -166,6 +172,34 @@ func (t ComboTarget) TimeoutFor(route *ComboRoute, stream bool) time.Duration {
 		return 0
 	}
 	return time.Duration(sec) * time.Second
+}
+
+// IdleTimeoutFor returns the effective mid-stream idle watchdog: leg override
+// first, then route default; <= 0 disables the watchdog.
+func (t ComboTarget) IdleTimeoutFor(route *ComboRoute) time.Duration {
+	sec := t.IdleTimeoutSeconds
+	if sec == 0 && route != nil {
+		sec = route.IdleTimeoutSeconds
+	}
+	if sec <= 0 {
+		return 0
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// RetriesFor returns the extra tries for this leg: leg override first, then
+// the route default. Negative values are clamped to 0 upstream.
+func (t ComboTarget) RetriesFor(route *ComboRoute) int {
+	if t.RetriesPerLeg != nil {
+		if *t.RetriesPerLeg < 0 {
+			return 0
+		}
+		return *t.RetriesPerLeg
+	}
+	if route != nil && route.RetriesPerLeg > 0 {
+		return route.RetriesPerLeg
+	}
+	return 0
 }
 
 // IsEnabled reports whether this target is active (nil defaults to true).
@@ -192,8 +226,15 @@ type ComboRoute struct {
 	ResponseValidation *ResponseValidationConfig `json:"response_validation,omitempty"`
 	// RequireStreamDone marks a stream without the [DONE] sentinel as a failed target.
 	RequireStreamDone bool `json:"require_stream_done,omitempty"`
-	Enabled         bool          `json:"enabled"`
-	UpdatedAt       string        `json:"updated_at"`
+	// IdleTimeoutSeconds kills a stream when no new chunk arrives for N seconds
+	// after the first chunk (0 = off). Partial content is already delivered, so
+	// the request fails with 502 instead of switching legs.
+	IdleTimeoutSeconds int `json:"idle_timeout_seconds,omitempty"`
+	// RetriesPerLeg is the extra retry count applied to each leg before moving on
+	// (0 = one try per leg).
+	RetriesPerLeg int    `json:"retries_per_leg,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 // ResponseValidationConfig defines declarative response-body checks that turn a

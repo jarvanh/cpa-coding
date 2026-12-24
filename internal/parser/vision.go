@@ -43,10 +43,10 @@ func HasVisionContent(body []byte) bool {
 		Input    json.RawMessage `json:"input"`
 		Contents []struct {
 			Parts []struct {
-				InlineData *geminiBlob `json:"inlineData"`
+				InlineData  *geminiBlob `json:"inlineData"`
 				InlineSnake *geminiBlob `json:"inline_data"`
-				FileData   *geminiFile `json:"fileData"`
-				FileSnake  *geminiFile `json:"file_data"`
+				FileData    *geminiFile `json:"fileData"`
+				FileSnake   *geminiFile `json:"file_data"`
 			} `json:"parts"`
 		} `json:"contents"`
 	}

@@ -171,6 +171,8 @@ var configFields = []configFieldInfo{
 	{Name: "first_byte_timeout_seconds", Type: "integer", Default: 30, Description: "Per-target streaming first-chunk timeout in seconds (0 disables)"},
 	{Name: "response_validation", Type: "object", Default: map[string]any{}, Description: "Reject HTTP 200 bodies matching forbidden_substrings / required_substrings / min_content_length"},
 	{Name: "require_stream_done", Type: "boolean", Default: true, Description: "Treat a stream without the [DONE] sentinel as a failed target and cool it down"},
+	{Name: "idle_timeout_seconds", Type: "integer", Default: 0, Description: "Mid-stream idle watchdog: kill a stream when no new chunk arrives for N seconds (0 = off)"},
+	{Name: "retries_per_leg", Type: "integer", Default: 0, Description: "Extra retries on the same leg before falling through to the next target (0 = one try per leg)"},
 	{Name: "model_chains", Type: "object", Default: map[string]any{}, Description: "Combo router fallback chains keyed by virtual model alias"},
 }
 

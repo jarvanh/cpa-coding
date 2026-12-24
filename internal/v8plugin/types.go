@@ -44,41 +44,43 @@ type HostCaller func(method string, payload []byte) ([]byte, error)
 
 // PluginConfig holds plugin-owned settings from `plugins.configs.cpa-coding`.
 type PluginConfig struct {
-	DBPath           string                         `yaml:"db_path" json:"db_path"`
-	MaxBodyKB        int                            `yaml:"max_body_kb" json:"max_body_kb"`
-	RetentionDays    int                            `yaml:"retention_days" json:"retention_days"`
-	DashboardPath    string                         `yaml:"dashboard_path" json:"dashboard_path"`
-	DashboardTitle   string                         `yaml:"dashboard_title" json:"dashboard_title"`
-	PricingURL       string                         `yaml:"pricing_url" json:"pricing_url"`
-	PricingSyncHours int                            `yaml:"pricing_sync_hours" json:"pricing_sync_hours"`
-	RedactHeaders    bool                           `yaml:"redact_headers" json:"redact_headers"`
-	MaxAttempts      int                            `yaml:"max_attempts" json:"max_attempts"`
-	RetryStatuses    []int                          `yaml:"retry_statuses" json:"retry_statuses"`
-	NoFallbackStatuses []int                        `yaml:"no_fallback_statuses" json:"no_fallback_statuses"`
-	AttemptTimeoutSeconds  int                      `yaml:"attempt_timeout_seconds" json:"attempt_timeout_seconds"`
-	FirstByteTimeoutSeconds int                     `yaml:"first_byte_timeout_seconds" json:"first_byte_timeout_seconds"`
-	ResponseValidation *store.ResponseValidationConfig `yaml:"response_validation" json:"response_validation"`
-	RequireStreamDone bool `yaml:"require_stream_done" json:"require_stream_done"`
-	ModelChains      map[string][]store.ComboTarget `yaml:"model_chains" json:"model_chains"`
-	Vision           *store.VisionConfig            `yaml:"vision" json:"vision"`
+	DBPath                  string                          `yaml:"db_path" json:"db_path"`
+	MaxBodyKB               int                             `yaml:"max_body_kb" json:"max_body_kb"`
+	RetentionDays           int                             `yaml:"retention_days" json:"retention_days"`
+	DashboardPath           string                          `yaml:"dashboard_path" json:"dashboard_path"`
+	DashboardTitle          string                          `yaml:"dashboard_title" json:"dashboard_title"`
+	PricingURL              string                          `yaml:"pricing_url" json:"pricing_url"`
+	PricingSyncHours        int                             `yaml:"pricing_sync_hours" json:"pricing_sync_hours"`
+	RedactHeaders           bool                            `yaml:"redact_headers" json:"redact_headers"`
+	MaxAttempts             int                             `yaml:"max_attempts" json:"max_attempts"`
+	RetryStatuses           []int                           `yaml:"retry_statuses" json:"retry_statuses"`
+	NoFallbackStatuses      []int                           `yaml:"no_fallback_statuses" json:"no_fallback_statuses"`
+	AttemptTimeoutSeconds   int                             `yaml:"attempt_timeout_seconds" json:"attempt_timeout_seconds"`
+	FirstByteTimeoutSeconds int                             `yaml:"first_byte_timeout_seconds" json:"first_byte_timeout_seconds"`
+	ResponseValidation      *store.ResponseValidationConfig `yaml:"response_validation" json:"response_validation"`
+	RequireStreamDone       bool                            `yaml:"require_stream_done" json:"require_stream_done"`
+	IdleTimeoutSeconds      int                             `yaml:"idle_timeout_seconds" json:"idle_timeout_seconds"`
+	RetriesPerLeg           int                             `yaml:"retries_per_leg" json:"retries_per_leg"`
+	ModelChains             map[string][]store.ComboTarget  `yaml:"model_chains" json:"model_chains"`
+	Vision                  *store.VisionConfig             `yaml:"vision" json:"vision"`
 }
 
 // DefaultConfig returns sensible defaults for running inside CLIProxyAPI v8.
 func DefaultConfig() PluginConfig {
 	return PluginConfig{
-		DBPath:           "plugins/cpa-coding/dashboard.db",
-		MaxBodyKB:        2048,
-		RetentionDays:    90,
-		DashboardPath:    "/dashboard",
-		DashboardTitle:   "CPACoding",
-		PricingURL:       pricing.DefaultModelsDevURL,
-		PricingSyncHours: 24,
-		RedactHeaders:    true,
-		MaxAttempts:      3,
-		RetryStatuses:    []int{403, 429, 500, 502, 503},
-		AttemptTimeoutSeconds:  30,
+		DBPath:                  "plugins/cpa-coding/dashboard.db",
+		MaxBodyKB:               2048,
+		RetentionDays:           90,
+		DashboardPath:           "/dashboard",
+		DashboardTitle:          "CPACoding",
+		PricingURL:              pricing.DefaultModelsDevURL,
+		PricingSyncHours:        24,
+		RedactHeaders:           true,
+		MaxAttempts:             3,
+		RetryStatuses:           []int{403, 429, 500, 502, 503},
+		AttemptTimeoutSeconds:   30,
 		FirstByteTimeoutSeconds: 30,
-		RequireStreamDone:      true,
+		RequireStreamDone:       true,
 	}
 }
 
@@ -137,6 +139,8 @@ func (c PluginConfig) ComboRoutesFromConfig() []store.ComboRoute {
 			FirstByteTimeoutSeconds: c.FirstByteTimeoutSeconds,
 			ResponseValidation:      c.ResponseValidation,
 			RequireStreamDone:       c.RequireStreamDone,
+			IdleTimeoutSeconds:      c.IdleTimeoutSeconds,
+			RetriesPerLeg:           c.RetriesPerLeg,
 			Enabled:                 true,
 		})
 	}

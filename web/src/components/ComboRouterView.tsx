@@ -266,6 +266,44 @@ function TargetListEditor({
                 className="w-14 px-2 py-1.5 bg-white border border-[#E2E6EC] rounded font-mono"
               />
             </div>
+            <div className="flex items-center gap-1" title={t('combo.legIdleTimeoutHint')}>
+              <span className="text-[11px] text-[#5A6577]">I:</span>
+              <input
+                type="number"
+                min={-1}
+                max={3600}
+                placeholder="0"
+                value={tItem.idle_timeout_seconds ?? 0}
+                onChange={(e) => {
+                  const next = [...targets];
+                  next[idx] = {
+                    ...next[idx],
+                    idle_timeout_seconds: Math.max(-1, Number(e.target.value) || 0),
+                  };
+                  onChange(next);
+                }}
+                className="w-14 px-2 py-1.5 bg-white border border-[#E2E6EC] rounded font-mono"
+              />
+            </div>
+            <div className="flex items-center gap-1" title={t('combo.legRetriesHint')}>
+              <span className="text-[11px] text-[#5A6577]">R:</span>
+              <input
+                type="number"
+                min={0}
+                max={10}
+                placeholder="0"
+                value={tItem.retries_per_leg ?? 0}
+                onChange={(e) => {
+                  const next = [...targets];
+                  next[idx] = {
+                    ...next[idx],
+                    retries_per_leg: Math.max(0, Number(e.target.value) || 0),
+                  };
+                  onChange(next);
+                }}
+                className="w-12 px-2 py-1.5 bg-white border border-[#E2E6EC] rounded font-mono"
+              />
+            </div>
 
             <div className="flex items-center gap-0.5 ml-auto">
               <button
@@ -591,6 +629,8 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
         retry_statuses: parseStatuses(retryInput),
         attempt_timeout_seconds: Math.max(0, Number(editing.attempt_timeout_seconds) || 0),
         first_byte_timeout_seconds: Math.max(0, Number(editing.first_byte_timeout_seconds) || 0),
+        idle_timeout_seconds: Math.max(0, Number(editing.idle_timeout_seconds) || 0),
+        retries_per_leg: Math.max(0, Number(editing.retries_per_leg) || 0),
         no_fallback_statuses: parseStatuses(noFallbackInput, []),
         response_validation: validation,
         require_stream_done: Boolean(editing.require_stream_done),
@@ -1079,6 +1119,34 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
                 />
                 {t('combo.requireStreamDone')}
               </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.idleTimeout')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={3600}
+                    value={editing.idle_timeout_seconds ?? 0}
+                    onChange={(e) =>
+                      setEditing({ ...editing, idle_timeout_seconds: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.retriesPerLeg')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={editing.retries_per_leg ?? 0}
+                    onChange={(e) =>
+                      setEditing({ ...editing, retries_per_leg: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
+                  />
+                </div>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="block text-[#5A6577] mb-1">{t('combo.forbiddenSubstrings')}</label>
