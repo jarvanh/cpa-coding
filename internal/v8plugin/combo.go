@@ -747,7 +747,8 @@ streamLoop:
 					bufferedChunks = append(bufferedChunks, append([]byte(nil), cp...))
 					bufferedBytes += len(cp)
 				}
-				finished, err := pumpHostStream(caller, openResp.StreamID, req.StreamID, firstChunk, onChunk, target.IdleTimeoutFor(route))
+				var deliveredBytes int64
+				finished, err := pumpHostStream(caller, openResp.StreamID, req.StreamID, firstChunk, onChunk, target.IdleTimeoutFor(route), &deliveredBytes)
 				if !finished {
 					return
 				}
@@ -767,6 +768,22 @@ streamLoop:
 						detail.HTTPStatus = 499
 					} else {
 						tracker.RecordFailure(route.Name, healthKey, detail.HTTPStatus, detail.Message, route.CooldownSeconds)
+						// 中流失败时内容已部分下发：先发显式截断标记再关流，
+						// 让客户端能区分完整回答与截断回答。
+						truncBody, _ := json.Marshal(map[string]any{
+							"error": map[string]any{
+								"message":         "response truncated mid-stream",
+								"type":            "server_error",
+								"code":            "stream_truncated",
+								"truncated":       true,
+								"delivered_bytes": deliveredBytes,
+							},
+						})
+						truncPayload := append(append([]byte("data: "), truncBody...), '\n', '\n')
+						emitReq, _ := json.Marshal(HostStreamEmitRequest{StreamID: req.StreamID, Payload: truncPayload})
+						if _, emitErr := caller("host.stream.emit", emitReq); emitErr != nil {
+							log.Printf("[cpa-coding] combo stream %q truncation marker emit failed: %v", route.Name, emitErr)
+						}
 					}
 					closePayload.Error = err.Error()
 					closePayload.ErrorDetail = detail
@@ -905,11 +922,14 @@ var errStreamIdle = errors.New("combo stream idle timeout")
 // idle > 0 enables the mid-stream watchdog: if no new non-empty chunk arrives
 // within idle seconds of the last one, the stream is declared stuck and the
 // caller records a failure and closes the downstream stream with an error.
-func pumpHostStream(caller HostCaller, upstreamID, downstreamID string, chunk HostModelStreamReadResponse, onChunk func([]byte), idle time.Duration) (bool, error) {
+func pumpHostStream(caller HostCaller, upstreamID, downstreamID string, chunk HostModelStreamReadResponse, onChunk func([]byte), idle time.Duration, delivered *int64) (bool, error) {
 	lastData := time.Now()
 	for {
 		if len(chunk.Payload) > 0 {
 			lastData = time.Now()
+			if delivered != nil {
+				*delivered += int64(len(chunk.Payload))
+			}
 			if onChunk != nil {
 				onChunk(chunk.Payload)
 			}
