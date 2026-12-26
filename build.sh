@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PLUGIN_NAME="cpa-coding"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 OS_NAME="$(uname -s)"
 
 case "${OS_NAME}" in

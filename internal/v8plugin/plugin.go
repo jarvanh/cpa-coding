@@ -14,8 +14,8 @@ import (
 	"cpadashboard/internal/store"
 )
 
-// Version is injected at build time: -ldflags "-X cpadashboard/internal/v8plugin.Version=0.1.0".
-var Version = "0.1.0"
+// Version is injected at build time: -ldflags "-X cpadashboard/internal/v8plugin.Version=...".
+var Version = "0.2.0"
 
 // rpcSchema 6 matches CLIProxyAPI v8 and preserves unescaped JSON in management responses.
 const rpcSchema uint32 = 6
@@ -197,8 +197,8 @@ func (p *Instance) handleRegister(payload []byte) ([]byte, error) {
 		Metadata: metadataResponse{
 			Name:             "cpa-coding",
 			Version:          Version,
-			Author:           "Hungs20",
-			GitHubRepository: "https://github.com/Hungs20/cpa-coding",
+			Author:           "Javis (jarvanh fork)",
+			GitHubRepository: "https://github.com/jarvanh/cpa-coding",
 			ConfigFields:     configFields,
 		},
 		Capabilities: capabilitiesResponse{
