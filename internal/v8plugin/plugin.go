@@ -197,7 +197,7 @@ func (p *Instance) handleRegister(payload []byte) ([]byte, error) {
 		Metadata: metadataResponse{
 			Name:             "cpa-coding",
 			Version:          Version,
-			Author:           "Javis (jarvanh fork)",
+			Author:           "Javis",
 			GitHubRepository: "https://github.com/jarvanh/cpa-coding",
 			ConfigFields:     configFields,
 		},
