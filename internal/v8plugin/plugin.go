@@ -173,6 +173,7 @@ var configFields = []configFieldInfo{
 	{Name: "require_stream_done", Type: "boolean", Default: true, Description: "Treat a stream without the [DONE] sentinel as a failed target and cool it down"},
 	{Name: "idle_timeout_seconds", Type: "integer", Default: 0, Description: "Mid-stream idle watchdog: kill a stream when no new chunk arrives for N seconds (0 = off)"},
 	{Name: "retries_per_leg", Type: "integer", Default: 0, Description: "Extra retries on the same leg before falling through to the next target (0 = one try per leg)"},
+	{Name: "advanced", Type: "object", Default: nil, Description: "Advanced resilience: no_retry_statuses, backoff_statuses/base_ms/max_ms, cooldown_by_status, stream_only_targets, nonstream_only_targets"},
 	{Name: "model_chains", Type: "object", Default: map[string]any{}, Description: "Combo router fallback chains keyed by virtual model alias"},
 }
 

@@ -61,6 +61,7 @@ type PluginConfig struct {
 	RequireStreamDone       bool                            `yaml:"require_stream_done" json:"require_stream_done"`
 	IdleTimeoutSeconds      int                             `yaml:"idle_timeout_seconds" json:"idle_timeout_seconds"`
 	RetriesPerLeg           int                             `yaml:"retries_per_leg" json:"retries_per_leg"`
+	Advanced                store.AdvancedConfig            `yaml:"advanced" json:"advanced"`
 	ModelChains             map[string][]store.ComboTarget  `yaml:"model_chains" json:"model_chains"`
 	Vision                  *store.VisionConfig             `yaml:"vision" json:"vision"`
 }
@@ -141,6 +142,13 @@ func (c PluginConfig) ComboRoutesFromConfig() []store.ComboRoute {
 			RequireStreamDone:       c.RequireStreamDone,
 			IdleTimeoutSeconds:      c.IdleTimeoutSeconds,
 			RetriesPerLeg:           c.RetriesPerLeg,
+			NoRetryStatuses:         c.Advanced.NoRetryStatuses,
+			BackoffStatuses:         c.Advanced.BackoffStatuses,
+			BackoffBaseMS:           c.Advanced.BackoffBaseMS,
+			BackoffMaxMS:            c.Advanced.BackoffMaxMS,
+			CooldownByStatus:        c.Advanced.CooldownByStatus,
+			StreamOnlyTargets:       c.Advanced.StreamOnlyTargets,
+			NonStreamOnlyTargets:    c.Advanced.NonStreamOnlyTargets,
 			Enabled:                 true,
 		})
 	}

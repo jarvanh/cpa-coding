@@ -182,6 +182,8 @@ export interface ComboTarget {
   first_byte_timeout_seconds?: number;
   idle_timeout_seconds?: number;
   retries_per_leg?: number;
+  no_retry_statuses?: number[];
+  request_shape?: string;
 }
 
 export interface ComboRoute {
@@ -203,6 +205,13 @@ export interface ComboRoute {
   require_stream_done?: boolean;
   idle_timeout_seconds?: number;
   retries_per_leg?: number;
+  no_retry_statuses?: number[];
+  backoff_statuses?: number[];
+  backoff_base_ms?: number;
+  backoff_max_ms?: number;
+  cooldown_by_status?: Record<string, number>;
+  stream_only_targets?: string[];
+  nonstream_only_targets?: string[];
   enabled: boolean;
   updated_at?: string;
 }

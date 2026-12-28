@@ -153,6 +153,10 @@ type ComboTarget struct {
 	// Per-leg retry count override (nil = inherit route default): extra tries on
 	// the same leg before falling through to the next one.
 	RetriesPerLeg *int `json:"retries_per_leg,omitempty" yaml:"retries_per_leg,omitempty"`
+	// Per-leg status codes that skip same-leg retry (empty = inherit route default).
+	NoRetryStatuses []int `json:"no_retry_statuses,omitempty" yaml:"no_retry_statuses,omitempty"`
+	// Per-leg request-shape restriction: "stream" / "nonstream" / "" (both).
+	RequestShape string `json:"request_shape,omitempty" yaml:"request_shape,omitempty"`
 }
 
 // TimeoutFor returns the effective timeout for this leg: leg override first,
@@ -202,6 +206,29 @@ func (t ComboTarget) RetriesFor(route *ComboRoute) int {
 	return 0
 }
 
+// NoRetryFor returns the effective status codes that must skip same-leg retry.
+func (t ComboTarget) NoRetryFor(route *ComboRoute) []int {
+	if len(t.NoRetryStatuses) > 0 {
+		return t.NoRetryStatuses
+	}
+	if route != nil {
+		return route.NoRetryStatuses
+	}
+	return nil
+}
+
+// AllowsShape reports whether this target may serve the given request shape.
+func (t ComboTarget) AllowsShape(stream bool) bool {
+	switch strings.ToLower(strings.TrimSpace(t.RequestShape)) {
+	case "stream":
+		return stream
+	case "nonstream", "non-stream":
+		return !stream
+	default:
+		return true
+	}
+}
+
 // IsEnabled reports whether this target is active (nil defaults to true).
 func (t ComboTarget) IsEnabled() bool {
 	return t.Enabled == nil || *t.Enabled
@@ -232,9 +259,23 @@ type ComboRoute struct {
 	IdleTimeoutSeconds int `json:"idle_timeout_seconds,omitempty"`
 	// RetriesPerLeg is the extra retry count applied to each leg before moving on
 	// (0 = one try per leg).
-	RetriesPerLeg int    `json:"retries_per_leg,omitempty"`
-	Enabled       bool   `json:"enabled"`
-	UpdatedAt     string `json:"updated_at"`
+	RetriesPerLeg int `json:"retries_per_leg,omitempty"`
+	// NoRetryStatuses skips same-leg retry for deterministic errors (400/401/403/530...).
+	NoRetryStatuses []int `json:"no_retry_statuses,omitempty"`
+	// BackoffStatuses are eligible for exponential backoff between same-leg retries.
+	BackoffStatuses []int `json:"backoff_statuses,omitempty"`
+	// BackoffBaseMS / BackoffMaxMS bound the exponential delay (0 = no backoff).
+	BackoffBaseMS int `json:"backoff_base_ms,omitempty"`
+	BackoffMaxMS  int `json:"backoff_max_ms,omitempty"`
+	// CooldownByStatus overrides route cooldown seconds for specific status codes.
+	CooldownByStatus map[int]int `json:"cooldown_by_status,omitempty"`
+	// StreamOnlyTargets / NonStreamOnlyTargets restrict model names by request shape.
+	StreamOnlyTargets    []string `json:"stream_only_targets,omitempty"`
+	NonStreamOnlyTargets []string `json:"nonstream_only_targets,omitempty"`
+	// Stream is a transient per-request flag used by buildAttemptPlan (not persisted).
+	Stream    bool   `json:"-"`
+	Enabled   bool   `json:"enabled"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 // ResponseValidationConfig defines declarative response-body checks that turn a
@@ -244,6 +285,42 @@ type ResponseValidationConfig struct {
 	ForbiddenSubstrings []string `json:"forbidden_substrings,omitempty"`
 	RequiredSubstrings  []string `json:"required_substrings,omitempty"`
 	MinContentLength    int      `json:"min_content_length,omitempty"`
+}
+
+// AdvancedConfig holds the route-level resilience/shaping options serialized
+// into combo_routes.advanced_json so fields can evolve without schema churn.
+type AdvancedConfig struct {
+	NoRetryStatuses      []int       `json:"no_retry_statuses,omitempty"`
+	BackoffStatuses      []int       `json:"backoff_statuses,omitempty"`
+	BackoffBaseMS        int         `json:"backoff_base_ms,omitempty"`
+	BackoffMaxMS         int         `json:"backoff_max_ms,omitempty"`
+	CooldownByStatus     map[int]int `json:"cooldown_by_status,omitempty"`
+	StreamOnlyTargets    []string    `json:"stream_only_targets,omitempty"`
+	NonStreamOnlyTargets []string    `json:"nonstream_only_targets,omitempty"`
+}
+
+// Advanced returns this route's advanced config (empty when unset).
+func (r ComboRoute) Advanced() AdvancedConfig {
+	return AdvancedConfig{
+		NoRetryStatuses:      r.NoRetryStatuses,
+		BackoffStatuses:      r.BackoffStatuses,
+		BackoffBaseMS:        r.BackoffBaseMS,
+		BackoffMaxMS:         r.BackoffMaxMS,
+		CooldownByStatus:     r.CooldownByStatus,
+		StreamOnlyTargets:    r.StreamOnlyTargets,
+		NonStreamOnlyTargets: r.NonStreamOnlyTargets,
+	}
+}
+
+// SetAdvanced applies an advanced config onto the route fields.
+func (r *ComboRoute) SetAdvanced(a AdvancedConfig) {
+	r.NoRetryStatuses = a.NoRetryStatuses
+	r.BackoffStatuses = a.BackoffStatuses
+	r.BackoffBaseMS = a.BackoffBaseMS
+	r.BackoffMaxMS = a.BackoffMaxMS
+	r.CooldownByStatus = a.CooldownByStatus
+	r.StreamOnlyTargets = a.StreamOnlyTargets
+	r.NonStreamOnlyTargets = a.NonStreamOnlyTargets
 }
 
 // HasEnabledTargets reports whether the route has a usable target.

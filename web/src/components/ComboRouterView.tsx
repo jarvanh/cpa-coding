@@ -304,6 +304,22 @@ function TargetListEditor({
                 className="w-12 px-2 py-1.5 bg-white border border-[#E2E6EC] rounded font-mono"
               />
             </div>
+            <div className="flex items-center gap-1" title={t('combo.legShapeHint')}>
+              <span className="text-[11px] text-[#5A6577]">S:</span>
+              <select
+                value={tItem.request_shape ?? ''}
+                onChange={(e) => {
+                  const next = [...targets];
+                  next[idx] = { ...next[idx], request_shape: e.target.value };
+                  onChange(next);
+                }}
+                className="px-1 py-1.5 bg-white border border-[#E2E6EC] rounded text-[11px]"
+              >
+                <option value="">*</option>
+                <option value="stream">S</option>
+                <option value="nonstream">N</option>
+              </select>
+            </div>
 
             <div className="flex items-center gap-0.5 ml-auto">
               <button
@@ -434,6 +450,10 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
   const [originalName, setOriginalName] = useState<string>();
   const [retryInput, setRetryInput] = useState('403, 429, 500, 502, 503');
   const [noFallbackInput, setNoFallbackInput] = useState('');
+  const [noRetryInput, setNoRetryInput] = useState('');
+  const [backoffStatusInput, setBackoffStatusInput] = useState('');
+  const [cooldownMapInput, setCooldownMapInput] = useState('');
+  const [shapeModelsInput, setShapeModelsInput] = useState('');
   const [forbiddenInput, setForbiddenInput] = useState('');
   const [requiredInput, setRequiredInput] = useState('');
 
@@ -528,6 +548,14 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
       });
       setRetryInput((route.retry_statuses ?? [403, 429, 500, 502, 503]).join(', '));
       setNoFallbackInput((route.no_fallback_statuses ?? []).join(', '));
+      setNoRetryInput((route.no_retry_statuses ?? []).join(', '));
+      setBackoffStatusInput((route.backoff_statuses ?? []).join(', '));
+      setCooldownMapInput(
+        Object.entries(route.cooldown_by_status ?? {})
+          .map(([k, v]) => `${k}:${v}`)
+          .join(', '),
+      );
+      setShapeModelsInput((route.stream_only_targets ?? []).join(', '));
       setForbiddenInput((route.response_validation?.forbidden_substrings ?? []).join('\n'));
       setRequiredInput((route.response_validation?.required_substrings ?? []).join('\n'));
     } else {
@@ -537,6 +565,10 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
       });
       setRetryInput('403, 429, 500, 502, 503');
       setNoFallbackInput('');
+      setNoRetryInput('');
+      setBackoffStatusInput('');
+      setCooldownMapInput('');
+      setShapeModelsInput('');
       setForbiddenInput('');
       setRequiredInput('');
     }
@@ -631,6 +663,23 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
         first_byte_timeout_seconds: Math.max(0, Number(editing.first_byte_timeout_seconds) || 0),
         idle_timeout_seconds: Math.max(0, Number(editing.idle_timeout_seconds) || 0),
         retries_per_leg: Math.max(0, Number(editing.retries_per_leg) || 0),
+        no_retry_statuses: parseStatuses(noRetryInput, []),
+        backoff_statuses: parseStatuses(backoffStatusInput, []),
+        backoff_base_ms: Math.max(0, Number(editing.backoff_base_ms) || 0),
+        backoff_max_ms: Math.max(0, Number(editing.backoff_max_ms) || 0),
+        cooldown_by_status: (() => {
+          const m: Record<string, number> = {};
+          for (const part of cooldownMapInput.split(/[\s,]+/)) {
+            const [k, v] = part.split(':');
+            const code = Number(k);
+            const sec = Number(v);
+            if (Number.isInteger(code) && code >= 100 && code < 600 && Number.isInteger(sec) && sec >= 0) {
+              m[String(code)] = sec;
+            }
+          }
+          return Object.keys(m).length > 0 ? m : undefined;
+        })(),
+        stream_only_targets: splitLines(shapeModelsInput).length > 0 ? splitLines(shapeModelsInput) : undefined,
         no_fallback_statuses: parseStatuses(noFallbackInput, []),
         response_validation: validation,
         require_stream_done: Boolean(editing.require_stream_done),
@@ -1146,6 +1195,42 @@ export function ComboRouterView({ knownModels, onOpenPlayground, onOpenSetup }: 
                     className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono"
                   />
                 </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.noRetryStatuses')}</label>
+                  <input type="text" value={noRetryInput} onChange={(e) => setNoRetryInput(e.target.value)}
+                    placeholder="400, 401, 402, 403, 530" className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.backoffStatuses')}</label>
+                  <input type="text" value={backoffStatusInput} onChange={(e) => setBackoffStatusInput(e.target.value)}
+                    placeholder="408, 429, 500, 502, 503, 504" className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono" />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.backoffBaseMS')}</label>
+                  <input type="number" min={0} value={editing.backoff_base_ms ?? 0}
+                    onChange={(e) => setEditing({ ...editing, backoff_base_ms: Math.max(0, Number(e.target.value) || 0) })}
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.backoffMaxMS')}</label>
+                  <input type="number" min={0} value={editing.backoff_max_ms ?? 0}
+                    onChange={(e) => setEditing({ ...editing, backoff_max_ms: Math.max(0, Number(e.target.value) || 0) })}
+                    className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[#5A6577] mb-1">{t('combo.cooldownByStatus')}</label>
+                  <input type="text" value={cooldownMapInput} onChange={(e) => setCooldownMapInput(e.target.value)}
+                    placeholder="401:120, 530:120, 429:1" className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono" />
+                </div>
+              </div>
+              <div className="text-xs">
+                <label className="block text-[#5A6577] mb-1">{t('combo.streamOnlyTargets')}</label>
+                <input type="text" value={shapeModelsInput} onChange={(e) => setShapeModelsInput(e.target.value)}
+                  placeholder="runner-workbuddy/hy4.1-flash (stream-only, comma separated)" className="w-full px-3 py-1.5 border border-[#E2E6EC] rounded-md font-mono" />
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>

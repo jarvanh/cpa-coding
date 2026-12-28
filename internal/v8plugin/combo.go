@@ -361,6 +361,7 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 	callerScope, _ := req.Metadata["caller_scope"].(string)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	route.Stream = false
 	attempts := buildAttemptPlan(ctx, route, tracker, st)
 	cancel()
 	if len(attempts) == 0 {
@@ -380,6 +381,7 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 	}
 
 	var lastErr *EnvelopeError
+	var lastStatus int
 	runID, headers := playgroundRun(req.Headers)
 
 attemptLoop:
@@ -387,6 +389,10 @@ attemptLoop:
 		legRetries := target.RetriesFor(route)
 		for legTry := 0; legTry <= legRetries; legTry++ {
 			if legTry > 0 {
+				if statusInList(lastStatus, target.NoRetryFor(route)) {
+					break attemptLoop
+				}
+				backoffBeforeRetry(route, lastStatus, legTry)
 				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s retry %d/%d", route.Name, route.Strategy, i, target.Model, legTry, legRetries)
 			}
 			healthKey := targetHealthKey(target)
@@ -425,6 +431,7 @@ attemptLoop:
 				if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
 					envErr.HTTPStatus = 499
 					lastErr = envErr
+					lastStatus = lastErr.HTTPStatus
 					recordAttempt(499, envErr.Code)
 					log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
 					break attemptLoop
@@ -434,8 +441,9 @@ attemptLoop:
 					envErr = &EnvelopeError{Code: "combo_target_timeout", Message: errTargetTimeout.Error(), HTTPStatus: http.StatusGatewayTimeout}
 				}
 				lastErr = envErr
+				lastStatus = lastErr.HTTPStatus
 				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
+				recordLegFailure(tracker, route, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
 				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s failed: %s (status=%d)", route.Name, route.Strategy, i, target.Model, envErr.Message, envErr.HTTPStatus)
 				if shouldFallbackStatus(envErr.HTTPStatus, route, true) {
 					continue
@@ -445,7 +453,7 @@ attemptLoop:
 				if envErr.HTTPStatus == 0 {
 					if st := statusFromEnvelopeError(callErr); st > 0 {
 						envErr.HTTPStatus = st
-						tracker.RecordFailure(route.Name, healthKey, st, envErr.Message, route.CooldownSeconds)
+						recordLegFailure(tracker, route, healthKey, st, envErr.Message, route.CooldownSeconds)
 					}
 				}
 				break
@@ -454,16 +462,18 @@ attemptLoop:
 			var execResp HostModelExecutionResponse
 			if err := json.Unmarshal(rawResp, &execResp); err != nil {
 				lastErr = &EnvelopeError{Code: "decode_error", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+				lastStatus = lastErr.HTTPStatus
 				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
+				recordLegFailure(tracker, route, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
 				continue
 			}
 
 			if execResp.StatusCode >= 200 && execResp.StatusCode < 300 {
 				if err := validateComboResponse(execResp.Body, route.ResponseValidation); err != nil {
 					lastErr = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+					lastStatus = lastErr.HTTPStatus
 					recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-					tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+					recordLegFailure(tracker, route, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
 					log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s rejected by response validation: %s", route.Name, route.Strategy, i, target.Model, err)
 					if shouldFallbackStatus(lastErr.HTTPStatus, route, false) {
 						continue
@@ -499,6 +509,7 @@ attemptLoop:
 			}
 
 			lastErr = formatRetryError(execResp.StatusCode, execResp.Body)
+			lastStatus = lastErr.HTTPStatus
 			if isClientCanceled(execResp.StatusCode, lastErr.Message) {
 				lastErr.HTTPStatus = 499
 				recordAttempt(499, lastErr.Code)
@@ -506,7 +517,7 @@ attemptLoop:
 				break
 			}
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-			tracker.RecordFailure(route.Name, healthKey, execResp.StatusCode, lastErr.Message, route.CooldownSeconds)
+			recordLegFailure(tracker, route, healthKey, execResp.StatusCode, lastErr.Message, route.CooldownSeconds)
 			log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s returned HTTP %d", route.Name, route.Strategy, i, target.Model, execResp.StatusCode)
 			if shouldFallbackStatus(execResp.StatusCode, route, false) {
 				continue
@@ -517,6 +528,7 @@ attemptLoop:
 
 	if lastErr == nil {
 		lastErr = &EnvelopeError{Code: "combo_exhausted", Message: "all combo targets failed", HTTPStatus: http.StatusBadGateway}
+		lastStatus = lastErr.HTTPStatus
 	}
 	p.mu.RLock()
 	cache := p.cache
@@ -557,6 +569,7 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 	callerScope, _ := req.Metadata["caller_scope"].(string)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	route.Stream = true
 	attempts := buildAttemptPlan(ctx, route, tracker, st)
 	cancel()
 	if len(attempts) == 0 {
@@ -581,6 +594,7 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 	}()
 
 	var lastErr *EnvelopeError
+	var lastStatus int
 	runID, headers := playgroundRun(req.Headers)
 
 streamLoop:
@@ -588,6 +602,10 @@ streamLoop:
 		legRetries := target.RetriesFor(route)
 		for legTry := 0; legTry <= legRetries; legTry++ {
 			if legTry > 0 {
+				if statusInList(lastStatus, target.NoRetryFor(route)) {
+					break streamLoop
+				}
+				backoffBeforeRetry(route, lastStatus, legTry)
 				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s retry %d/%d", route.Name, route.Strategy, i, target.Model, legTry, legRetries)
 			}
 			healthKey := targetHealthKey(target)
@@ -626,13 +644,15 @@ streamLoop:
 				if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
 					envErr.HTTPStatus = 499
 					lastErr = envErr
+					lastStatus = lastErr.HTTPStatus
 					recordAttempt(499, envErr.Code)
 					log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
 					break streamLoop
 				}
 				lastErr = envErr
+				lastStatus = lastErr.HTTPStatus
 				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
+				recordLegFailure(tracker, route, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
 				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s failed: %s (status=%d)", route.Name, route.Strategy, i, target.Model, envErr.Message, envErr.HTTPStatus)
 				if shouldFallbackStatus(envErr.HTTPStatus, route, true) {
 					continue
@@ -643,8 +663,9 @@ streamLoop:
 			var openResp HostModelStreamResponse
 			if err := json.Unmarshal(rawOpen, &openResp); err != nil || openResp.StreamID == "" {
 				lastErr = &EnvelopeError{Code: "decode_error", Message: "invalid host stream response", HTTPStatus: http.StatusBadGateway}
+				lastStatus = lastErr.HTTPStatus
 				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, lastErr.Message, route.CooldownSeconds)
+				recordLegFailure(tracker, route, healthKey, http.StatusBadGateway, lastErr.Message, route.CooldownSeconds)
 				continue
 			}
 
@@ -655,13 +676,14 @@ streamLoop:
 					Message:    fmt.Sprintf("combo target %s returned HTTP %d", target.Model, openResp.StatusCode),
 					HTTPStatus: openResp.StatusCode,
 				}
+				lastStatus = lastErr.HTTPStatus
 				if isClientCanceled(openResp.StatusCode, lastErr.Message) {
 					lastErr.HTTPStatus = 499
 					recordAttempt(499, lastErr.Code)
 					break streamLoop
 				}
 				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, openResp.StatusCode, lastErr.Message, route.CooldownSeconds)
+				recordLegFailure(tracker, route, healthKey, openResp.StatusCode, lastErr.Message, route.CooldownSeconds)
 				if shouldFallbackStatus(openResp.StatusCode, route, false) {
 					continue
 				}
@@ -675,7 +697,7 @@ streamLoop:
 				if timedOut {
 					lastErr := &EnvelopeError{Code: "combo_target_timeout", Message: errTargetTimeout.Error(), HTTPStatus: http.StatusGatewayTimeout}
 					recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-					tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+					recordLegFailure(tracker, route, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
 					log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s first-chunk timeout", route.Name, route.Strategy, i, target.Model)
 					if i+1 < len(attempts) {
 						continue
@@ -697,13 +719,14 @@ streamLoop:
 					return okEnvelope(ExecutorStreamResponse{Headers: openResp.Headers})
 				}
 				lastErr = toEnvelopeError(err)
+				lastStatus = lastErr.HTTPStatus
 				if isClientCanceled(lastErr.HTTPStatus, lastErr.Message) {
 					lastErr.HTTPStatus = 499
 					recordAttempt(499, lastErr.Code)
 					break streamLoop
 				}
 				recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-				tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+				recordLegFailure(tracker, route, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
 				if shouldFallbackStatus(lastErr.HTTPStatus, route, true) {
 					continue
 				}
@@ -715,8 +738,9 @@ streamLoop:
 				if err := validateComboResponse([]byte(bytesJoin(first).String()), route.ResponseValidation); err != nil {
 					closeHostModelStream(caller, openResp.StreamID)
 					lastErr = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
+					lastStatus = lastErr.HTTPStatus
 					recordAttempt(lastErr.HTTPStatus, lastErr.Code)
-					tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
+					recordLegFailure(tracker, route, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
 					log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s rejected by response validation: %s", route.Name, route.Strategy, i, target.Model, err)
 					continue
 				}
@@ -767,7 +791,7 @@ streamLoop:
 					if isClientCanceled(detail.HTTPStatus, detail.Message) {
 						detail.HTTPStatus = 499
 					} else {
-						tracker.RecordFailure(route.Name, healthKey, detail.HTTPStatus, detail.Message, route.CooldownSeconds)
+						recordLegFailure(tracker, route, healthKey, detail.HTTPStatus, detail.Message, route.CooldownSeconds)
 						// 中流失败时内容已部分下发：先发显式截断标记再关流，
 						// 让客户端能区分完整回答与截断回答。
 						truncBody, _ := json.Marshal(map[string]any{
@@ -789,7 +813,7 @@ streamLoop:
 					closePayload.ErrorDetail = detail
 				} else if route.ResponseValidation != nil {
 					if err := validateComboResponse([]byte(bytesJoin(bufferedChunks).String()), route.ResponseValidation); err != nil {
-						tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
+						recordLegFailure(tracker, route, healthKey, http.StatusBadGateway, err.Error(), route.CooldownSeconds)
 						closePayload.Error = err.Error()
 						closePayload.ErrorDetail = &EnvelopeError{Code: "combo_response_invalid", Message: err.Error(), HTTPStatus: http.StatusBadGateway}
 					} else {
@@ -797,7 +821,7 @@ streamLoop:
 					}
 				} else if route.RequireStreamDone && !streamHasDone(bufferedChunks) {
 					msg := "upstream stream ended before [DONE]"
-					tracker.RecordFailure(route.Name, healthKey, http.StatusBadGateway, msg, route.CooldownSeconds)
+					recordLegFailure(tracker, route, healthKey, http.StatusBadGateway, msg, route.CooldownSeconds)
 					closePayload.Error = msg
 					closePayload.ErrorDetail = &EnvelopeError{Code: "combo_stream_truncated", Message: msg, HTTPStatus: http.StatusBadGateway}
 				} else {
@@ -821,6 +845,7 @@ streamLoop:
 
 	if lastErr == nil {
 		lastErr = &EnvelopeError{Code: "combo_exhausted", Message: "all combo targets failed", HTTPStatus: http.StatusBadGateway}
+		lastStatus = lastErr.HTTPStatus
 	}
 	return marshalEnvelopeError(lastErr), nil
 }
@@ -1009,6 +1034,9 @@ func buildAttemptPlan(ctx context.Context, route *store.ComboRoute, tracker *Com
 		if !t.IsEnabled() || strings.TrimSpace(t.Model) == "" {
 			continue
 		}
+		if !t.AllowsShape(route.Stream) || !shapeAllowed(route, t.Model, route.Stream) {
+			continue
+		}
 		if rem := tracker.CooldownRemaining(route.Name, targetHealthKey(t)); rem > 0 {
 			cooling = append(cooling, coolingItem{target: t, rem: rem})
 		} else {
@@ -1152,6 +1180,79 @@ func shouldFallbackStatus(status int, route *store.ComboRoute, onUnknownErr bool
 		return true
 	}
 	return status >= 500 && status <= 599
+}
+
+// statusInList reports whether status appears in list.
+func statusInList(status int, list []int) bool {
+	for _, s := range list {
+		if s == status {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveCooldown returns the status-specific cooldown, or the route default.
+func effectiveCooldown(route *store.ComboRoute, status int) int {
+	if route != nil {
+		if sec, ok := route.CooldownByStatus[status]; ok && sec >= 0 {
+			return sec
+		}
+		return route.CooldownSeconds
+	}
+	return 0
+}
+
+// recordLegFailure records a failure with the status-specific cooldown.
+func recordLegFailure(tracker *ComboHealthTracker, route *store.ComboRoute, model string, status int, errMsg string, _ int) {
+	tracker.RecordFailure(route.Name, model, status, errMsg, effectiveCooldown(route, status))
+}
+
+// backoffBeforeRetry sleeps an exponential delay when the last failure status
+// is eligible for backoff. Base/max come from the route (0 = disabled).
+func backoffBeforeRetry(route *store.ComboRoute, prevStatus int, legTry int) {
+	if route == nil || !statusInList(prevStatus, route.BackoffStatuses) {
+		return
+	}
+	base := route.BackoffBaseMS
+	maxMS := route.BackoffMaxMS
+	if base <= 0 || maxMS <= 0 {
+		return
+	}
+	delay := base
+	for i := 1; i < legTry; i++ {
+		delay *= 2
+		if delay >= maxMS {
+			delay = maxMS
+			break
+		}
+	}
+	if delay > maxMS {
+		delay = maxMS
+	}
+	time.Sleep(time.Duration(delay) * time.Millisecond)
+}
+
+// shapeAllowed applies route-level stream/nonstream target restrictions.
+func shapeAllowed(route *store.ComboRoute, model string, stream bool) bool {
+	if route == nil {
+		return true
+	}
+	in := func(list []string) bool {
+		for _, m := range list {
+			if strings.EqualFold(strings.TrimSpace(m), strings.TrimSpace(model)) {
+				return true
+			}
+		}
+		return false
+	}
+	if stream && in(route.NonStreamOnlyTargets) {
+		return false
+	}
+	if !stream && in(route.StreamOnlyTargets) {
+		return false
+	}
+	return true
 }
 
 var errTargetTimeout = errors.New("combo target timeout")
