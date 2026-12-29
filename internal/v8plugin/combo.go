@@ -389,8 +389,9 @@ attemptLoop:
 		legRetries := target.RetriesFor(route)
 		for legTry := 0; legTry <= legRetries; legTry++ {
 			if legTry > 0 {
+				// no_retry_statuses 只跳过「同一条腿」的重试，不能中断整个组合降级链。
 				if statusInList(lastStatus, target.NoRetryFor(route)) {
-					break attemptLoop
+					break
 				}
 				backoffBeforeRetry(route, lastStatus, legTry)
 				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s retry %d/%d", route.Name, route.Strategy, i, target.Model, legTry, legRetries)
@@ -602,8 +603,9 @@ streamLoop:
 		legRetries := target.RetriesFor(route)
 		for legTry := 0; legTry <= legRetries; legTry++ {
 			if legTry > 0 {
+				// no_retry_statuses 只跳过「同一条腿」的重试，不能中断整个组合降级链。
 				if statusInList(lastStatus, target.NoRetryFor(route)) {
-					break streamLoop
+					break
 				}
 				backoffBeforeRetry(route, lastStatus, legTry)
 				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s retry %d/%d", route.Name, route.Strategy, i, target.Model, legTry, legRetries)
